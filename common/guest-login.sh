@@ -11,6 +11,7 @@ esac
 ghostrack_default_bash_prompt() {
     [ "${PROMPT_COMMAND-}" = ghostrack_default_bash_prompt ] || return 0
     unset PROMPT_COMMAND
+    [ -t 1 ] && [ -t 2 ] && [ "${NO_COLOR+x}" != x ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] || return 0
     # Compare Bash's literal prompt, including its deferred expansion.
     # shellcheck disable=SC2016
     case ${PS1-} in
@@ -103,12 +104,13 @@ if [ -z "${GHOSTRACK_NETWORK_SHOWN:-}" ]; then
             printf '%s\n' "$(head -c 4096 "$release" 2>/dev/null | guest_os)"
             guest_network | head -c 2048
         } | LC_ALL=C awk '
-            function detail(label, value, end) {
+            function detail(label, value, limit, end) {
                 # Remove terminal controls and bidirectional formatting.
                 gsub(/[\001-\037\177]/, "", value)
                 gsub(/\302[\200-\237]|\330\234|\342\200[\216\217\250-\256]|\342\201[\246-\257]/, "", value)
-                if (length(value) > 256) {
-                    end=256
+                limit=(label == "Forwards") ? 2048 : 256
+                if (length(value) > limit) {
+                    end=limit
                     while (substr(value, end+1, 1) ~ /[\200-\277]/) end--
                     value=substr(value, 1, end)
                 }
