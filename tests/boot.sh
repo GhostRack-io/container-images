@@ -144,14 +144,18 @@ PYTHON
     rm -rf "${work}/oci"
 }
 
-# ssh_run [timeout SECONDS] COMMAND...: COMMAND as root in the instance.
+# ssh_run [timeout SECONDS] [tty] [COMMAND...]: SSH as root in the instance.
 ssh_run() {
-    local limit=()
-    if [[ $1 == timeout ]]; then
+    local limit=() tty=()
+    if [[ ${1:-} == timeout ]]; then
         limit=(timeout "$2")
         shift 2
     fi
-    "${limit[@]}" ssh -q -i "${work}/key" -p "${port}" \
+    if [[ ${1:-} == tty ]]; then
+        tty=(-tt)
+        shift
+    fi
+    "${limit[@]}" ssh "${tty[@]}" -q -i "${work}/key" -p "${port}" \
         -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=3 \
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
         root@127.0.0.1 "$@"
@@ -315,6 +319,14 @@ PYTHON
         return
     fi
     ssh_run sh -s "${init}" "${mirrors}" <<< "${inside}" > "${case_dir}/inside.txt" 2>&1 || true
+    local login
+    login=$(TERM=xterm ssh_run timeout 10 tty <<< '[ -t 0 ] && exit 0' 2>&1) || fail "${name}: interactive SSH login failed"
+    [[ ${login} == *"_____"*"_____"* && ${login} == *$'\e[1;95m'* ]] \
+        || fail "${name}: interactive SSH did not show the colored login wordmark"
+    [[ ${login} == *"  CPU "* && ${login} == *"  OS "* ]] \
+        || fail "${name}: interactive SSH did not show CPU and OS"
+    [[ $(ssh_run 'printf login-check') == login-check ]] \
+        || fail "${name}: a noninteractive SSH command printed login output"
     # The instance powers itself off; the session may end before it answers.
     ssh_run timeout 20 poweroff > /dev/null 2>&1 || true
     waited=0

@@ -26,6 +26,9 @@ done
 sed -i 's/^#*rc_provide=.*/rc_provide="net"/' /etc/rc.conf
 grep -q -x 'rc_provide="net"' /etc/rc.conf || echo 'rc_provide="net"' >> /etc/rc.conf
 
+install -d -m 0755 /etc/profile.d
+install -m 0644 "${build}/common/guest-login.sh" /etc/profile.d/ghostrack-network.sh
+
 install -d -m 0755 /etc/ssh/sshd_config.d
 install -m 0644 "${build}/common/sshd-ghostrack.conf" /etc/ssh/sshd_config.d/00-ghostrack.conf
 

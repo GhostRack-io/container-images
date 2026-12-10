@@ -63,6 +63,9 @@ done
 awk -F: '\''$2 ~ /^\$/ { print $1 }'\'' /etc/shadow | while read -r user; do
     fail "${user} has a password hash"
 done
+profile=/etc/profile.d/ghostrack-network.sh
+[ -r "${profile}" ] || fail "no guest login profile"
+sh -n "${profile}" || fail "invalid guest login profile"
 [ -x /sbin/init ] || fail "/sbin/init is not an executable"
 for path in /boot/vmlinuz /usr/sbin/NetworkManager /usr/bin/cloud-init /etc/netplan /usr/sbin/chronyd /usr/sbin/dhclient; do
     [ -e "${path}" ] && fail "${path} is in the image"

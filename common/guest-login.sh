@@ -1,0 +1,163 @@
+# GhostRack login banner. Sourced by /etc/profile on interactive logins.
+# shellcheck shell=sh
+
+case $- in
+    *i*) ;;
+    *) return 0 ;;
+esac
+
+# Bash reads user startup files after this profile. Check the prompt after
+# those files have run. Leave any prompt hook installed by them in charge.
+ghostrack_default_bash_prompt() {
+    [ "${PROMPT_COMMAND-}" = ghostrack_default_bash_prompt ] || return 0
+    unset PROMPT_COMMAND
+    # Compare Bash's literal prompt, including its deferred expansion.
+    # shellcheck disable=SC2016
+    case ${PS1-} in
+        '\s-\v\$ ' | '[\u@\h \W]\$ ' | '\u@\h:\w\$ ')
+            PS1='\[\033[1;95m\]\u@\h\[\033[0m\]:\[\033[36m\]\w\[\033[0m\]\$ '
+            ;;
+        '${debian_chroot:+($debian_chroot)}\u@\h:\w\$ ' | '\[\e]0;\u@\h: \w\a\]${debian_chroot:+($debian_chroot)}\u@\h:\w\$ ')
+            PS1=${PS1%'\u@\h:\w\$ '}'\[\033[1;95m\]\u@\h\[\033[0m\]:\[\033[36m\]\w\[\033[0m\]\$ '
+            ;;
+    esac
+}
+
+if [ -t 1 ] && [ -t 2 ] && [ "${NO_COLOR+x}" != x ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ]; then
+    if [ -n "${BASH_VERSION:-}" ]; then
+        if [ "${PROMPT_COMMAND+x}" != x ]; then
+            PROMPT_COMMAND=ghostrack_default_bash_prompt
+        fi
+    else
+        case ${PS1-} in
+            '\w \$ ' | '\h:\w\$ ')
+                case $(readlink "/proc/$$/exe" 2>/dev/null) in
+                    */busybox | */busybox.static)
+                        PS1='\[\033[1;95m\]\h\[\033[0m\]:\[\033[36m\]\w\[\033[0m\]\$ '
+                        ;;
+                esac
+                ;;
+        esac
+    fi
+fi
+
+# Some distributions also source /etc/profile.d from an interactive bashrc.
+# Print and ask once per login, even if the network answer is unavailable.
+if [ -z "${GHOSTRACK_NETWORK_SHOWN:-}" ]; then
+    GHOSTRACK_NETWORK_SHOWN=1
+    export GHOSTRACK_NETWORK_SHOWN
+    (
+        ghost='' rack='' reset=''
+        if [ -t 1 ] && [ "${NO_COLOR+x}" != x ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ]; then
+            ghost=$(printf '\033[1;95m')
+            rack=$(printf '\033[1m')
+            reset=$(printf '\033[0m')
+        fi
+        # Match the wordmark in deploy/install/install.sh.
+        wordmark() {
+            printf '  %s%s%s%s%s%s\n' "$ghost" "$1" "$reset" "$rack" "$2" "$reset"
+        }
+        printf '\n'
+        wordmark '  _____ _    _  ____   _____ _______' ' _____             _____ _  __'
+        wordmark ' / ____| |  | |/ __ \ / ____|__   __' '|  __ \     /\    / ____| |/ /'
+        wordmark '| |  __| |__| | |  | | (___    | |  ' '| |__) |   /  \  | |    | '\'' /'
+        wordmark '| | |_ |  __  | |  | |\___ \   | |  ' '|  _  /   / /\ \ | |    |  <'
+        wordmark '| |__| | |  | | |__| |____) |  | |  ' "| | \\ \\  / ____ \\| |____| . \\"
+        wordmark ' \_____|_|  |_|\____/|_____/   |_|  ' "|_|  \\_\\/_/    \\_\\\\_____|_|\\_\\"
+        printf '\n'
+
+        # Keep a single proxy-independent request, with a one-second budget.
+        guest_network() {
+            url='http://169.254.169.42/v1/network.txt?view=login'
+            if command -v curl >/dev/null 2>&1; then
+                curl --noproxy '*' -fsm 1 "$url" 2>/dev/null
+            elif command -v wget >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+                timeout 1 env -u http_proxy -u HTTP_PROXY -u all_proxy -u ALL_PROXY wget -qT 1 -O - "$url" 2>/dev/null
+            fi
+        }
+
+        guest_cpu() {
+            LC_ALL=C awk -F ':[[:space:]]*' '
+                /^model name[[:space:]]*:/ { print $2; found=1; exit }
+                /^(Hardware|Processor)[[:space:]]*:/ && $2 !~ /^[0-9]+$/ { fallback=$2 }
+                END { if (!found && fallback != "") print fallback }
+            '
+        }
+
+        guest_os() {
+            LC_ALL=C awk '
+                /^PRETTY_NAME=/ {
+                    sub(/^PRETTY_NAME=/, "")
+                    sub(/^"/, "")
+                    sub(/"$/, "")
+                    print
+                    exit
+                }
+            '
+        }
+
+        release=/etc/os-release
+        [ -r "$release" ] || release=/usr/lib/os-release
+        {
+            printf '%s\n' "$(head -c 4096 /proc/cpuinfo 2>/dev/null | guest_cpu)"
+            printf '%s\n' "$(head -c 4096 "$release" 2>/dev/null | guest_os)"
+            guest_network | head -c 2048
+        } | LC_ALL=C awk '
+            function detail(label, value, end) {
+                # Remove terminal controls and bidirectional formatting.
+                gsub(/[\001-\037\177]/, "", value)
+                gsub(/\302[\200-\237]|\330\234|\342\200[\216\217\250-\256]|\342\201[\246-\257]/, "", value)
+                if (length(value) > 256) {
+                    end=256
+                    while (substr(value, end+1, 1) ~ /[\200-\277]/) end--
+                    value=substr(value, 1, end)
+                }
+                if (value != "") printf "  %-16s%s\n", label, value
+            }
+            NR <= 2 { field[NR]=$0; next }
+            !network_read {
+                network_read=1
+                if ($0 == "GhostRack login 1") {
+                    login=1
+                } else if (/^Dedicated IP /) {
+                    row["Dedicated IP"]=substr($0, 14)
+                } else if (/^Shared IP /) {
+                    shared=substr($0, 11)
+                    if (match(shared, /; outgoing ports? /)) {
+                        row["Outgoing ports"]=substr(shared, RSTART+RLENGTH)
+                        shared=substr(shared, 1, RSTART-1)
+                    }
+                    if (match(shared, /, ports /)) {
+                        row["Forwards"]=substr(shared, RSTART+RLENGTH)
+                        shared=substr(shared, 1, RSTART-1)
+                    }
+                    row["Shared IP"]=shared
+                } else if ($0 == "Address not known yet.") {
+                    row["Network"]=$0
+                }
+                next
+            }
+            login && index($0, "\t") {
+                tab=index($0, "\t")
+                label=substr($0, 1, tab-1)
+                row[label]=substr($0, tab+1)
+            }
+            END {
+                detail("Size", row["Size"])
+                detail("CPU", field[1])
+                detail("Root disk", row["Root disk"])
+                detail("Disk I/O", row["Disk I/O"])
+                detail("Host bandwidth", row["Host bandwidth"])
+                detail("OS", field[2])
+                detail("Image", row["Image"])
+                detail("Digest", row["Digest"])
+                detail("Dedicated IP", row["Dedicated IP"])
+                detail("Shared IP", row["Shared IP"])
+                detail("Forwards", row["Forwards"])
+                detail("Outgoing ports", row["Outgoing ports"])
+                detail("Network", row["Network"])
+            }
+        '
+        printf '\n'
+    )
+fi

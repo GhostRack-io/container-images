@@ -9,6 +9,9 @@ set -eu
 family=$1
 build=$(dirname "$0")
 
+install -d -m 0755 /etc/profile.d
+install -m 0644 "${build}/guest-login.sh" /etc/profile.d/ghostrack-network.sh
+
 install -d -m 0755 /etc/ssh/sshd_config.d
 install -m 0644 "${build}/sshd-ghostrack.conf" /etc/ssh/sshd_config.d/00-ghostrack.conf
 
