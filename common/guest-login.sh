@@ -10,7 +10,13 @@ esac
 # those files have run. Leave any prompt hook installed by them in charge.
 ghostrack_default_bash_prompt() {
     [ "${PROMPT_COMMAND-}" = ghostrack_default_bash_prompt ] || return 0
-    unset PROMPT_COMMAND
+    unset 'PROMPT_COMMAND[0]' 2>/dev/null || return 0
+    # Startup files can append to the scalar hook, making it an array.
+    # Leave the remaining commands in charge in that case.
+    # shellcheck disable=SC3044 # This function is only installed by Bash.
+    if declare -p PROMPT_COMMAND >/dev/null 2>&1; then
+        return 0
+    fi
     [ -t 1 ] && [ -t 2 ] && [ "${NO_COLOR+x}" != x ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] || return 0
     # Compare Bash's literal prompt, including its deferred expansion.
     # shellcheck disable=SC2016
@@ -26,7 +32,8 @@ ghostrack_default_bash_prompt() {
 
 if [ -t 1 ] && [ -t 2 ] && [ "${NO_COLOR+x}" != x ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ]; then
     if [ -n "${BASH_VERSION:-}" ]; then
-        if [ "${PROMPT_COMMAND+x}" != x ]; then
+        # shellcheck disable=SC3044 # Bash-only branch.
+        if ! declare -p PROMPT_COMMAND >/dev/null 2>&1; then
             PROMPT_COMMAND=ghostrack_default_bash_prompt
         fi
     else
