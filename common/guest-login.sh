@@ -155,7 +155,12 @@ if [ -z "${GHOSTRACK_NETWORK_SHOWN:-}" ]; then
                 detail("Size", row["Size"])
                 detail("CPU", field[1])
                 detail("Root disk", row["Root disk"])
-                detail("Disk I/O", row["Disk I/O"])
+                if (row["Disk IOPS"] != "" || row["Disk write"] != "") {
+                    detail("Disk IOPS", row["Disk IOPS"])
+                    detail("Disk write", row["Disk write"])
+                } else {
+                    detail("Disk I/O", row["Disk I/O"])
+                }
                 detail("Host bandwidth", row["Host bandwidth"])
                 detail("OS", field[2])
                 detail("Image", row["Image"])
