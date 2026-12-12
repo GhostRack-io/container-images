@@ -28,7 +28,7 @@ display_name = "Debian 13"
 family = "debian"
 init = "systemd"
 stop_signal = 37
-base = "docker.io/library/debian:13@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6"
+base = "docker.io/library/debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2"
 minimum_memory_bytes = 268_435_456 # 256 MiB
 x86_64_level = 1
 
@@ -39,7 +39,7 @@ display_name = "Debian 12"
 family = "debian"
 init = "systemd"
 stop_signal = 37
-base = "docker.io/library/debian:12@sha256:268fb24c39bca92d326dd83ea3abebe4a3f7751c804ffef23bb6d857dd343ff8"
+base = "docker.io/library/debian:12@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75"
 minimum_memory_bytes = 268_435_456 # 256 MiB
 x86_64_level = 1
 
@@ -50,7 +50,7 @@ display_name = "Ubuntu 26.04"
 family = "ubuntu"
 init = "systemd"
 stop_signal = 37
-base = "docker.io/library/ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c"
+base = "docker.io/library/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db"
 minimum_memory_bytes = 268_435_456 # 256 MiB
 x86_64_level = 1
 
@@ -61,7 +61,7 @@ display_name = "Ubuntu 24.04"
 family = "ubuntu"
 init = "systemd"
 stop_signal = 37
-base = "docker.io/library/ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852"
+base = "docker.io/library/ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b"
 minimum_memory_bytes = 268_435_456 # 256 MiB
 x86_64_level = 1
 
@@ -72,7 +72,7 @@ display_name = "Ubuntu 22.04"
 family = "ubuntu"
 init = "systemd"
 stop_signal = 37
-base = "docker.io/library/ubuntu:22.04@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11"
+base = "docker.io/library/ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb"
 minimum_memory_bytes = 268_435_456 # 256 MiB
 x86_64_level = 1
 
@@ -94,7 +94,7 @@ display_name = "Alpine Linux edge"
 family = "alpine"
 init = "openrc"
 stop_signal = 12
-base = "docker.io/library/alpine:edge@sha256:020dfcbaaf4cc1078bf2d9c7ba31a8466e334061dcd2f248001d68f79e52c000"
+base = "docker.io/library/alpine:edge@sha256:2dea97a48e36f00d50cb2bb9dda99384da355affd1e2041e85dcf20321d9cc83"
 minimum_memory_bytes = 268_435_456 # 256 MiB
 x86_64_level = 1
 
@@ -105,7 +105,7 @@ display_name = "Rocky Linux 10"
 family = "rhel"
 init = "systemd"
 stop_signal = 37
-base = "docker.io/rockylinux/rockylinux:10@sha256:827d37bc128288ccf160ee318bb3cb92d591164cb217e92f8bc61e3982ae1834"
+base = "docker.io/rockylinux/rockylinux:10@sha256:d24beedc58f79b9e0e9289fedaa4fcbcbe692b1438883a86f177fd7c51053ca8"
 minimum_memory_bytes = 268_435_456 # 256 MiB
 x86_64_level = 3
 
@@ -116,7 +116,7 @@ display_name = "Rocky Linux 9"
 family = "rhel"
 init = "systemd"
 stop_signal = 37
-base = "docker.io/rockylinux/rockylinux:9@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f"
+base = "docker.io/rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4"
 minimum_memory_bytes = 536_870_912 # 512 MiB
 x86_64_level = 2
 
@@ -127,7 +127,7 @@ display_name = "AlmaLinux 10"
 family = "rhel"
 init = "systemd"
 stop_signal = 37
-base = "docker.io/library/almalinux:10@sha256:5a4b41a427c9717be8f4ac2a32aa22efbae5f9124fbcb79a6765394f312acfe8"
+base = "docker.io/library/almalinux:10@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375"
 minimum_memory_bytes = 268_435_456 # 256 MiB
 x86_64_level = 3
 
@@ -138,7 +138,7 @@ display_name = "AlmaLinux 9"
 family = "rhel"
 init = "systemd"
 stop_signal = 37
-base = "docker.io/library/almalinux:9@sha256:245f8aab832fe800aa42bdab5fad75ebbd8e0b4c9f24820a83c638b177857ae2"
+base = "docker.io/library/almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047"
 minimum_memory_bytes = 536_870_912 # 512 MiB
 x86_64_level = 2
 
@@ -149,6 +149,6 @@ display_name = "Arch Linux"
 family = "arch"
 init = "systemd"
 stop_signal = 37
-base = "docker.io/library/archlinux:base@sha256:d4594bb2300cba11f41c2f27923eb56f63d9988909c402f9c95517d1e362c899"
+base = "docker.io/library/archlinux:base@sha256:2c5ac1ad1892a11f26b77c0de62d15556ab4b11e97c166db9706f13e35ab77a7"
 minimum_memory_bytes = 268_435_456 # 256 MiB
 x86_64_level = 1
