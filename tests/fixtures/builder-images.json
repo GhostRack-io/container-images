@@ -1,0 +1,72 @@
+{
+  "mode": "published",
+  "native": [
+    {
+      "digest": "sha256:a12e7661656d9160408e494b6038c2774f2509a9b51a37ab44249db27f437407",
+      "kernel": {
+        "kernel": "6.18.67-ghostrack-container",
+        "kernel_release": "6.18.67-gh16"
+      },
+      "platform": {
+        "architecture": "amd64",
+        "os": "linux"
+      },
+      "reference": "ghcr.io/ghostrack-io/custom-builder@sha256:a12e7661656d9160408e494b6038c2774f2509a9b51a37ab44249db27f437407",
+      "slug": "debian-13",
+      "smoke": {
+        "cpu": "kvm64",
+        "memory_mib": 2496,
+        "result": "passed",
+        "rpm_installed_on_stock": false,
+        "successful_fresh_boots": 2
+      },
+      "stock_asset_sha256": "f31cf8972f9af9af7127b93e6f8f7da8d47d66b72d90a4a9cd7340a8632fe63c",
+      "stock_digest": "sha256:bdcc9380725e0a7c1b3220abdbdb4b4f60d5cbc1c88520faf167aa50405565a0",
+      "stock_minimum_disk_bytes": 0,
+      "stock_minimum_memory_bytes": 268435456,
+      "stock_reference": "ghcr.io/ghostrack-io/debian@sha256:bdcc9380725e0a7c1b3220abdbdb4b4f60d5cbc1c88520faf167aa50405565a0",
+      "stock_release": "images-20261212-2",
+      "tools": {
+        "g++": "14.2.0",
+        "gcc": "14.2.0",
+        "glibc": "glibc 2.41"
+      },
+      "x86_64_level": 1
+    },
+    {
+      "digest": "sha256:a6c161d65e317d6266de66f41a8117eb06d324d449653addc422424c86ca890e",
+      "kernel": {
+        "kernel": "6.18.67-ghostrack-container",
+        "kernel_release": "6.18.67-gh16"
+      },
+      "platform": {
+        "architecture": "amd64",
+        "os": "linux"
+      },
+      "reference": "ghcr.io/ghostrack-io/custom-builder@sha256:a6c161d65e317d6266de66f41a8117eb06d324d449653addc422424c86ca890e",
+      "slug": "rocky-9",
+      "smoke": {
+        "cpu": "Nehalem",
+        "memory_mib": 2496,
+        "result": "passed",
+        "rpm_installed_on_stock": true,
+        "successful_fresh_boots": 2
+      },
+      "stock_asset_sha256": "f31cf8972f9af9af7127b93e6f8f7da8d47d66b72d90a4a9cd7340a8632fe63c",
+      "stock_digest": "sha256:4a23c3f3383e0cae93a572afc27a670daffec0da5e3469d63355b534756e7ff6",
+      "stock_minimum_disk_bytes": 0,
+      "stock_minimum_memory_bytes": 536870912,
+      "stock_reference": "ghcr.io/ghostrack-io/rockylinux@sha256:4a23c3f3383e0cae93a572afc27a670daffec0da5e3469d63355b534756e7ff6",
+      "stock_release": "images-20261212-2",
+      "tools": {
+        "g++": "14.2.0",
+        "gcc": "14.2.0",
+        "glibc": "glibc 2.41"
+      },
+      "x86_64_level": 2
+    }
+  ],
+  "schema": 1,
+  "stock_asset_sha256": "f31cf8972f9af9af7127b93e6f8f7da8d47d66b72d90a4a9cd7340a8632fe63c",
+  "stock_release": "images-20261212-2"
+}
