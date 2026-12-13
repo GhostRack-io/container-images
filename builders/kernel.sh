@@ -81,7 +81,7 @@ verify() {
     release=$(jq -er '.release.kernel_release | select(type == "string")' "$manifest") \
         || die "the manifest names no kernel release"
     kernel=$dest/kernel
-    [[ ! -e $kernel && ! -e $dest/kernel.partial ]] || die "$kernel exists already"
+    [[ ! -e $kernel && ! -e $dest/kernel.partial ]] || die "$kernel or $dest/kernel.partial exists already"
     # Extracted aside, and named DEST/kernel only once it is checked.
     mkdir -- "$dest/kernel.partial"
     tar -xzf "$archive" -C "$dest/kernel.partial" --no-same-owner --no-same-permissions \
