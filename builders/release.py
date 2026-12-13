@@ -6,12 +6,16 @@
   release.py verify --slugs SLUGS_JSON DIR SLUG
   release.py publish --native-dir DIR --slugs SLUGS_JSON EXPECTED...
   release.py write --native-dir DIR --slugs SLUGS_JSON --output FILE EXPECTED...
+  release.py check --release TAG --images IMAGES_JSON BUILDER_IMAGES_JSON
 
 EXPECTED is --expected-stock-release TAG --expected-stock-sha256 HEX
 --expected-kernel-identity JSON: every bake must have used them. publish
 pushes each bake to ghcr.io/ghostrack-io/custom-builder under the
 registry login skopeo has; write writes builder-images.json, the bakes
-present in DIR (a non-empty subset of the lineup) in slug order.
+present in DIR (a non-empty subset of the lineup) in slug order. check
+is the release's last look at builder-images.json before it attaches it:
+of this tag and these images.json bytes, and every reference served
+anonymously by its digest.
 """
 
 import argparse
@@ -25,6 +29,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,6 +49,16 @@ STOCK_TAG = re.compile(r"images-([0-9]{8})-([0-9]{1,4})")
 SLUG = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}")
 KERNEL_RELEASE = re.compile(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?-gh[0-9]+")
 KERNEL_UNAME = re.compile(r"[A-Za-z0-9._+-]{1,64}")
+# The platform's refresh reads at most this much of builder-images.json.
+MAX_RELEASE_FILE = 64 * 1024
+# An anonymous read is tried READ_ATTEMPTS times, each attempt bounded and
+# each retry waiting READ_DELAY seconds longer, so that a registry's passing
+# error or stall does not cost a release. The runners' skopeo (1.13) retries
+# network errors only (--retry-times): not a registry's 5xx answer, and no
+# stalled read.
+READ_ATTEMPTS = 3
+READ_TIMEOUT = 60
+READ_DELAY = 10
 
 
 class ReleaseError(ValueError):
@@ -429,9 +444,9 @@ def verified_bakes(args):
     return native
 
 
-def skopeo(*args):
+def skopeo(*args, timeout=1800):
     return subprocess.run(["skopeo", *args], stdin=subprocess.DEVNULL, capture_output=True,
-                          timeout=1800, check=False)
+                          timeout=timeout, check=False)
 
 
 def skopeo_error(result):
@@ -448,6 +463,23 @@ def inspect_tag(tag, *, allow_missing=False):
     if allow_missing and re.search(r": manifest unknown(?:: [^\n\r\"]+)?\"?\s*$", detail, re.I):
         return None
     raise ReleaseError(f"inspect {tag}: {detail}")
+
+
+def read_anonymously(reference):
+    """The manifest bytes `reference` serves without credentials, as a
+    renter's host pulls it."""
+    for attempt in range(1, READ_ATTEMPTS + 1):
+        if attempt > 1:
+            time.sleep(READ_DELAY * (attempt - 1))
+        try:
+            result = skopeo("inspect", "--raw", "--no-creds", f"docker://{reference}", timeout=READ_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            detail = f"no answer in {READ_TIMEOUT} s"
+            continue
+        if result.returncode == 0:
+            return result.stdout
+        detail = skopeo_error(result)
+    raise ReleaseError(f"read {reference} anonymously ({READ_ATTEMPTS} attempts): {detail}")
 
 
 def publish_native(image):
@@ -482,9 +514,31 @@ def publish_native(image):
         require(result.returncode == 0, f"copy {tag}: {skopeo_error(result)}")
         raw = inspect_tag(tag)
     require(raw == image.manifest, f"retention tag {tag} serves another manifest")
-    result = skopeo("inspect", "--raw", "--no-creds", f"docker://{reference}")
-    require(result.returncode == 0, f"read {reference} anonymously: {skopeo_error(result)}")
-    require(result.stdout == image.manifest, f"anonymous reference {reference} serves another manifest")
+    require(read_anonymously(reference) == image.manifest,
+            f"anonymous reference {reference} serves another manifest")
+
+
+def check_release(path, images, tag):
+    """The number of builder images in `path`, a builder-images.json of
+    the release `tag` and its `images` file, each reference read back
+    anonymously by its digest."""
+    with regular_file(path).open("rb") as file:
+        data = file.read(MAX_RELEASE_FILE + 1)
+    require(len(data) <= MAX_RELEASE_FILE, f"{path.name} is over {MAX_RELEASE_FILE // 1024} KiB")
+    document = parse_json(data)
+    require(document.get("stock_release") == tag, f"{path.name} is not of {tag}")
+    require(document.get("stock_asset_sha256") == sha256(regular_file(images).read_bytes()),
+            f"{path.name} is not of this {images.name}")
+    native = field(document, "native", list)
+    require(native, f"{path.name} lists no builder image")
+    for entry in native:
+        digest = field(entry, "digest", str)
+        digest_hex(digest)
+        reference = field(entry, "reference", str)
+        require(reference == f"{BUILDER_REPOSITORY}@{digest}", f"{reference} is not custom-builder@{digest}")
+        served = f"sha256:{sha256(read_anonymously(reference))}"
+        require(served == digest, f"{reference} serves {served}")
+    return len(native)
 
 
 def write_release(path, release):
@@ -544,6 +598,10 @@ def main(argv=None):
     bakes_parser("publish", "Push every bake to the builder repository.", subparsers)
     write = bakes_parser("write", "Write builder-images.json for every bake.", subparsers)
     write.add_argument("--output", type=Path, required=True, help="builder-images.json")
+    check = subparsers.add_parser("check", description="Check builder-images.json before a release attaches it.")
+    check.add_argument("--release", required=True, help="the release's tag")
+    check.add_argument("--images", type=Path, required=True, help="the images.json it releases")
+    check.add_argument("file", type=Path, help="builder-images.json")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     try:
         if args.command == "kernel-identity":
@@ -555,6 +613,9 @@ def main(argv=None):
         elif args.command == "verify":
             verify_native(args.directory, args.slug, read_slugs(args.slugs))
             print(f"{args.slug} verified")
+        elif args.command == "check":
+            count = check_release(args.file, args.images, args.release)
+            print(f"{args.file.name}: {count} builder images, each served by its digest")
         else:
             args.expected_kernel_identity = validate_kernel_identity(parse_json(args.expected_kernel_identity))
             native = verified_bakes(args)

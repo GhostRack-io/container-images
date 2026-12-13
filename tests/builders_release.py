@@ -1,5 +1,6 @@
 """builders/release.py: the stock inputs, the checks of a bake, publishing
-(against a fake skopeo on PATH) and builder-images.json.
+(against a fake skopeo on PATH), builder-images.json and the release's
+check of it.
 
     python3 -I tests/builders_release.py
 """
@@ -53,7 +54,7 @@ TAG = "images-20261212-2"
 KERNEL = {"kernel_release": "6.18.67-gh16", "kernel": "6.18.67-ghostrack-container", "boot_sha256": "b" * 64}
 
 FAKE_SKOPEO = r'''#!/usr/bin/env python3
-import hashlib, json, os, sys
+import hashlib, json, os, sys, time
 from pathlib import Path
 state = Path(os.environ["FAKE_SKOPEO_STATE"])
 store = state / "registry"
@@ -83,6 +84,14 @@ assert args[:2] == ["inspect", "--raw"], args
 reference = args[-1].removeprefix("docker://")
 if "@" in reference:
     assert args[2:-1] == ["--no-creds"], args
+    # The next N anonymous reads stall, then the next M fail.
+    for name in ("stalled", "flaky"):
+        left = state / name
+        if left.exists() and int(left.read_text()) > 0:
+            left.write_text(str(int(left.read_text()) - 1))
+            if name == "stalled":
+                time.sleep(60)
+            sys.exit('level=fatal msg="reading manifest: received unexpected HTTP status: 503 Service Unavailable"')
     if (state / "incorrect-digest").exists():
         sys.stdout.buffer.write(b"another manifest")
     else:
@@ -439,6 +448,12 @@ class Publish(Fixture):
         self.assertEqual(len(copied), len(LINEUP) - 1)
         self.assertNotIn(pushed, copied)
 
+    def test_a_failed_anonymous_read_is_tried_again(self):
+        self.enterContext(patch.object(release, "READ_DELAY", 0))
+        (self.state / "flaky").write_text("1")
+        out = self.run_release("publish")
+        self.assertEqual(out.count(" published as "), len(LINEUP))
+
     def test_conflicting_tag_and_auth_error_never_upload(self):
         self.run_release("publish")
         (self.state / "calls.jsonl").unlink()
@@ -475,6 +490,85 @@ class Publish(Fixture):
                                   "--expected-stock-sha256", release.sha256(self.asset),
                                   "--expected-kernel-identity", json.dumps(KERNEL), flag, str(self.root)])
                 self.assertIn("unrecognized arguments", stderr.getvalue())
+
+
+class Check(Fixture):
+    """The release's check of builder-images.json before it attaches it."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(release, "READ_DELAY", 0))
+        self.remove_bakes(*(slug for slug in LINEUP if slug not in ("debian-13", "rocky-9")))
+        self.run_release("publish")
+        self.run_release()
+        self.images = self.root / "images.json"
+        self.images.write_bytes(self.asset)
+        (self.state / "calls.jsonl").unlink()
+
+    def check(self, *, tag=TAG, error=None):
+        args = ["check", "--release", tag, "--images", str(self.images), str(self.output)]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            if error is None:
+                release.main(args)
+                return stdout.getvalue()
+            with self.assertRaises(SystemExit) as status:
+                release.main(args)
+        self.assertEqual(status.exception.code, 1)
+        self.assertIn(error, stderr.getvalue())
+        return None
+
+    def reads(self):
+        return [call[-1] for call in self.calls() if call[:3] == ["inspect", "--raw", "--no-creds"]]
+
+    def edit(self, change):
+        document = release.read_json(self.output)
+        change(document)
+        write_json(self.output, document)
+
+    def test_this_releases_file_passes_with_each_reference_read(self):
+        self.assertIn("2 builder images", self.check())
+        self.assertEqual(self.reads(), [f"docker://{entry['reference']}"
+                                        for entry in release.read_json(self.output)["native"]])
+
+    def test_a_failed_or_stalled_read_is_tried_again(self):
+        (self.state / "flaky").write_text("2")
+        self.check()
+        self.assertEqual(len(self.reads()), 4)
+        (self.state / "calls.jsonl").unlink()
+        (self.state / "stalled").write_text("1")
+        with patch.object(release, "READ_TIMEOUT", 0.5):
+            self.check()
+        self.assertEqual(len(self.reads()), 3)
+
+    def test_a_read_failing_every_attempt_fails_the_check(self):
+        (self.state / "flaky").write_text(str(release.READ_ATTEMPTS))
+        self.check(error=f"({release.READ_ATTEMPTS} attempts): level=fatal")
+        self.assertEqual(len(self.reads()), release.READ_ATTEMPTS)
+
+    def test_a_reference_must_be_served_by_its_digest(self):
+        (self.state / "incorrect-digest").write_text("")
+        self.check(error=f"serves sha256:{release.sha256(b'another manifest')}")
+
+    def test_a_file_of_another_release_or_images_json_is_refused_unread(self):
+        self.check(tag="images-20261213-1", error="builder-images.json is not of images-20261213-1")
+        self.images.write_bytes(self.asset + b"\n")
+        self.check(error="builder-images.json is not of this images.json")
+        self.assertFalse(self.reads())
+
+    def test_a_bad_reference_an_empty_list_or_over_64_kib_is_refused(self):
+        good = self.output.read_bytes()
+        self.edit(lambda document: document["native"][0].update(reference=f"{release.BUILDER_REPOSITORY}:latest"))
+        self.check(error="is not custom-builder@sha256:")
+        self.edit(lambda document: document.update(native=[]))
+        self.check(error="lists no builder image")
+        self.assertFalse(self.reads())
+        padded = good.rstrip(b"\n") + b" " * (release.MAX_RELEASE_FILE - len(good)) + b"\n"
+        self.output.write_bytes(padded)
+        self.assertEqual(len(padded), 64 * 1024)
+        self.check()
+        self.output.write_bytes(b" " + padded)
+        self.check(error="builder-images.json is over 64 KiB")
 
 
 class StockInputs(unittest.TestCase):

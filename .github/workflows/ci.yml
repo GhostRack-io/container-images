@@ -564,23 +564,12 @@ jobs:
         if: env.BUILDERS != '0'
         with:
           name: builder-images.json
+      # At most 64 KiB (what the platform's refresh reads), of this tag and
+      # this images.json, and each reference served anonymously by its
+      # digest; a read that fails is tried again.
       - name: Check builder-images.json
         if: env.BUILDERS != '0'
-        run: |
-          set -euo pipefail
-          tag="images-${DATE}-${NUMBER}"
-          # The platform's refresh reads at most 64 KiB of it.
-          (( $(stat -c %s builder-images.json) <= 65536 )) || { echo "builder-images.json is over 64 KiB" >&2; exit 1; }
-          sha=$(sha256sum < images.json | cut -d' ' -f1)
-          jq -e --arg tag "${tag}" --arg sha "${sha}" \
-            '.stock_release == $tag and .stock_asset_sha256 == $sha and (.native | length > 0)' builder-images.json > /dev/null \
-            || { echo "builder-images.json is not of ${tag} and this images.json" >&2; exit 1; }
-          jq -r '.native[] | .reference + " " + .digest' builder-images.json | while read -r reference digest; do
-            [[ ${reference} == "ghcr.io/ghostrack-io/custom-builder@${digest}" ]] \
-              || { echo "${reference} is not custom-builder@${digest}" >&2; exit 1; }
-            shown=sha256:$(skopeo inspect --raw --no-creds "docker://${reference}" | sha256sum | cut -d' ' -f1)
-            [[ ${shown} == "${digest}" ]] || { echo "${reference} serves ${shown}" >&2; exit 1; }
-          done
+        run: python3 -I builders/release.py check --release "images-${DATE}-${NUMBER}" --images images.json builder-images.json
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
