@@ -94,6 +94,8 @@ scripts/build.sh [NAME[:VERSION]...]       # podman; tags localhost/ghostrack-im
 tests/structure.sh [NAME[:VERSION]...]     # checks the built images without booting them
 tests/boot.sh --kernel DIR [NAME[:VERSION]...]
 tests/arch-stale-base.sh                   # Arch Linux from an old base
+python3 -I tests/builders_release.py       # the builder images' release script
+tests/builders-kernel.sh                   # the builder kernel's signature checks
 ```
 
 A bare name selects every version of it; no name selects every image.
@@ -108,7 +110,9 @@ and the image's labels, command and stop signal.
 
 `tests/boot.sh` boots each image as a container machine under QEMU with
 KVM, with a kernel-linux release's `bzImage` and `initramfs.cpio.zst` in
-`DIR` (kernel-linux's `scripts/build.sh` makes them). The root disk is the
+`DIR` (kernel-linux's `scripts/build.sh` makes them, or
+`builders/kernel.sh` fetches the platform's current release, below). Its
+QEMU harness, `scripts/boot-lib.sh`, is the builder bake's too. The root disk is the
 image's files on ext4 (`mkfs.ext4 -d`; the init's unpack mode, which the
 platform uses, is kernel-linux's to test). Each image boots three
 instances, all at the image's minimum memory: two from fresh disks, the
@@ -146,7 +150,10 @@ updates whether or not a base moved, or a run started by hand) it then
 pushes the tested images to `ghcr.io/ghostrack-io/<name>:<version>` and
 `:<version>-<YYYYMMDD>-<n>`, and writes `images.json` as a workflow
 artifact and as the asset of a release `images-<YYYYMMDD>-<n>`, with the
-same `n`: one more than the day's highest release. A dated tag that a
+same `n`: one more than the day's highest release. The release waits for
+the [builder images](#builder-images), is created as a draft, and is
+published once `builder-images.json` is attached (when there is one). A
+dated tag that a
 release names is never pushed again (a run that fails before its release
 leaves dated tags that no release names, and the next run reuses them). A
 build that fails does not hold back the others: the platform imports a
@@ -181,6 +188,80 @@ For the maintainer:
   request it opens does not start CI by itself (GitHub runs no workflow
   for the workflow token's events): close and reopen it, or push to its
   branch, to run the checks.
+
+## Builder images
+
+The native builder images, which the platform's builders boot for
+renters' builds, are stock images of a release with build tools, Nix and
+the platform's `ghostd` added: `builders/Containerfile` runs
+`builders/install.sh` and the platform's installer on the stock image,
+as one more layer above the stock layers, which stay byte for byte the
+stock image's. There is one image per slug of the platform's lineup
+(`debian-13`, `rocky-9`, …). Each bake boots its image twice under QEMU
+with KVM, from fresh disks, at 2496 MiB on the oldest CPU of the stock
+image's x86-64 level (`kvm64` or `Nehalem`; a level-3 image cannot be
+baked). It runs `builders/native-smoke.sh` in the first guest, checks
+that the second holds nothing of the first, and (Rocky) installs an RPM
+built in the first on the unchanged stock image.
+
+CI reads the platform's inputs once per run: the lineup
+(`/v1/apps/builders/images/slugs`), the installer
+(`/v1/apps/builders/images/scripts/renter-oci-install`) and the current
+kernel (`builders/kernel.sh`: the release channel's manifest, its
+signature checked with `builders/release-public-key.pem`, which must be
+the key `/v1/releases` serves). Then one leg per slug bakes on this run's
+`images.json`. The legs that passed are pushed to
+`ghcr.io/ghostrack-io/custom-builder`, tagged `sha256-<hex>` and named by
+digest, and listed in the release's `builder-images.json`, with the stock
+release and the SHA-256 of its `images.json`. A slug whose leg failed is
+left out and named in the release notes; the platform keeps that slug's
+current image. On a pull request the legs bake on the latest release's
+`images.json` and publish nothing.
+
+To bake locally (podman, skopeo, `qemu-system-x86_64`, `qemu-img`,
+`mkfs.ext4`, jq, python3 and a usable `/dev/kvm`, as a user other than
+root):
+
+```sh
+builders/kernel.sh fetch kernel-download
+builders/kernel.sh verify kernel-download/manifest.json kernel-download/kernel.tar.gz \
+    builders/release-public-key.pem https://apps.ghostrack.io/kernel/releases/ kernel-download
+curl -fsS -o slugs.json https://api.ghostrack.io/v1/apps/builders/images/slugs
+curl -fsS -o install.sh https://api.ghostrack.io/v1/apps/builders/images/scripts/renter-oci-install
+curl -fsSL -o images.json https://github.com/ghostrack-io/container-images/releases/download/TAG/images.json
+builders/bake.sh native kernel-download/kernel install.sh slugs.json TAG images.json [SLUG...]
+python3 -I builders/release.py verify --slugs slugs.json native SLUG
+```
+
+The bake's scratch, a few GB, is under `TMPDIR`. It is removed when every
+slug passed, and kept for its logs otherwise.
+
+When CI cannot publish them, the maintainer can: bake locally on the
+release's `images.json`, then, under their own `skopeo login ghcr.io`,
+
+```sh
+expected=(--native-dir native --slugs slugs.json --expected-stock-release TAG
+    --expected-stock-sha256 "$(sha256sum < images.json | cut -d' ' -f1)"
+    --expected-kernel-identity "$(python3 -I builders/release.py kernel-identity kernel-download/kernel)")
+python3 -I builders/release.py publish "${expected[@]}"
+python3 -I builders/release.py write "${expected[@]}" --output builder-images.json
+```
+
+and import the file into the platform with
+`ghost-admin builders images import`.
+
+For the maintainer:
+
+- The `custom-builder` package needs to grant this repository's workflows
+  write access once (its package settings, Manage Actions access).
+- When the platform's release key rotates, `builders/release-public-key.pem`
+  changes with it in a commit. Until then the builder legs fail, and the
+  stock images are released without builder images.
+- A release is published once. Re-running a failed builder leg after it
+  reruns the release job, which refuses the existing tag, and a leg's
+  bake is kept for a day only. So a leg that failed costs that release
+  its slug's builder image; a new run by hand on `main` bakes it again,
+  with a new stock release.
 
 ## Licence
 

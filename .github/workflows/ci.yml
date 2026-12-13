@@ -4,8 +4,8 @@
 # the tested images to GHCR, as ghcr.io/ghostrack-io/<name>:<version> and
 # :<version>-<YYYYMMDD>-<n>, and attaches images.json (the references by
 # the digests pushed) to a release images-<YYYYMMDD>-<n>, the same n. The
-# boot test (tests/boot.sh) needs KVM and a kernel-linux build, and does
-# not run here.
+# stock images' boot test (tests/boot.sh) needs KVM and a kernel-linux
+# build, and does not run here.
 #
 # A failed build does not stop the others' release: images.json is the
 # complete set of stock images, which the platform imports whole, so the
@@ -14,6 +14,17 @@
 # release, and the platform sees the image unchanged). An image that no
 # release has yet is left out. The run still shows the failed build; when
 # an image cannot be carried, nothing is released.
+#
+# The native builder images (builders/) are baked on the stock images of
+# the same run, one leg per slug of the platform's lineup, each booted in
+# two fresh guests with KVM, with the platform's current kernel and
+# installer. On a publish run the legs that passed are pushed to
+# ghcr.io/ghostrack-io/custom-builder and listed in builder-images.json,
+# the release's second file; a leg that fails leaves its slug out, and no
+# builder failure holds back the stock images. Elsewhere the legs bake on
+# the latest release's images.json and publish nothing. The release is
+# created as a draft and published once its files are attached, so it is
+# never seen with one file and not the other.
 name: CI
 
 on:
@@ -47,7 +58,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Lint the scripts
-        run: shellcheck -x scripts/*.sh tests/*.sh common/*.sh images/alpine/*.sh
+        run: shellcheck -x scripts/*.sh tests/*.sh common/*.sh images/alpine/*.sh builders/*.sh
+      - name: Test the builder release scripts
+        run: |
+          python3 -I tests/builders_release.py
+          tests/builders-kernel.sh
       - name: List the images
         id: list
         env:
@@ -229,16 +244,15 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  release:
+
+  # images.json of a publish run, for the builder legs and the release.
+  images:
     needs: [prepare, publish]
     # Every leg of the publish must have pushed or carried its image.
     if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.publish == 'true' && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
-    env:
-      DATE: ${{ needs.prepare.outputs.date }}
-      NUMBER: ${{ needs.prepare.outputs.number }}
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -274,15 +288,310 @@ jobs:
           cat images.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: images.json
-          path: images.json
+          name: stock-images
+          path: |
+            images.json
+            carried.txt
+          retention-days: 1
           if-no-files-found: error
-      - name: Release images.json
+          overwrite: true
+
+  # The platform's inputs of the builder bake, read once for every leg:
+  # the lineup, the installer and the current kernel, its signature checked
+  # with the committed key. Nothing of the stock images depends on it.
+  builder-inputs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      slugs: ${{ steps.lineup.outputs.slugs }}
+      kernel: ${{ steps.kernel.outputs.identity }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the lineup and the installer
+        id: lineup
+        run: |
+          set -euo pipefail
+          mkdir inputs
+          api=https://api.ghostrack.io/v1/apps/builders/images
+          curl -fsS --proto =https --max-time 60 --retry 3 --max-filesize 65536 \
+            -o inputs/slugs.json "${api}/slugs"
+          jq -e '.images | type == "object" and length > 0
+            and all(.[]; (.name | type == "string") and (.version | type == "string"))' inputs/slugs.json > /dev/null
+          curl -fsS --proto =https --max-time 60 --retry 3 --max-filesize 65536 \
+            -o inputs/install.sh "${api}/scripts/renter-oci-install"
+          sh -n inputs/install.sh
+          jq -c '.images' inputs/slugs.json
+          echo "slugs=$(jq -c '.images | keys' inputs/slugs.json)" >> "$GITHUB_OUTPUT"
+      - name: Fetch and verify the kernel
+        id: kernel
+        run: |
+          set -euo pipefail
+          builders/kernel.sh fetch fetched
+          # The committed key is the one the platform serves (without its
+          # trailing newline); a rotated key is a commit.
+          jq -er '.release_public_key_pem' fetched/releases.json > fetched/route-key.pem
+          cmp fetched/route-key.pem builders/release-public-key.pem \
+            || { echo "builders/release-public-key.pem is not the platform's release key" >&2; exit 1; }
+          kernel=$(builders/kernel.sh verify fetched/manifest.json fetched/kernel.tar.gz \
+            builders/release-public-key.pem https://apps.ghostrack.io/kernel/releases/ fetched)
+          release=$(jq -er '.release.kernel_release' fetched/manifest.json)
+          [[ ${release} == "$(jq -er '.kernel.release' fetched/releases.json)" ]] \
+            || { echo "the kernel manifest is of ${release}, not the platform's current kernel" >&2; exit 1; }
+          mv -T "${kernel}" inputs/kernel
+          python3 -I builders/release.py kernel-identity inputs/kernel > inputs/kernel-identity.json
+          cat inputs/kernel-identity.json
+          echo "identity=$(cat inputs/kernel-identity.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: builder-inputs
+          path: inputs
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  # One leg per slug: bake it on its stock image and boot-test it. On a
+  # publish run on this run's images.json, otherwise on the latest
+  # release's. Read-only: nothing is pushed here.
+  builders:
+    needs: [prepare, images, builder-inputs]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.builder-inputs.result == 'success' && (needs.prepare.outputs.publish != 'true' || needs.images.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        slug: ${{ fromJSON(needs.builder-inputs.outputs.slugs) }}
+    env:
+      SLUG: ${{ matrix.slug }}
+      PUBLISH: ${{ needs.prepare.outputs.publish }}
+      DATE: ${{ needs.prepare.outputs.date }}
+      NUMBER: ${{ needs.prepare.outputs.number }}
+      TMPDIR: /mnt/builders
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            podman skopeo qemu-system-x86 qemu-utils e2fsprogs jq zstd
+      - name: Let the runner use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Make the scratch space
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$TMPDIR"
+          sudo chown "$(id -u):$(id -g)" "$TMPDIR"
+          free=$(df --output=avail -B1 "$TMPDIR" | tail -n 1)
+          if (( free < 40 * 1024 ** 3 )); then
+            echo "$TMPDIR has $(( free / 1024 ** 3 )) GiB free; the bake needs 40 GiB" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: builder-inputs
+          path: inputs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.PUBLISH == 'true'
+        with:
+          name: stock-images
+          path: stock
+      - name: The stock release
+        id: stock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ${PUBLISH} == true ]]; then
+            echo "tag=images-${DATE}-${NUMBER}" >> "$GITHUB_OUTPUT"
+          else
+            latest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
+            gh release download "${latest}" --repo "$GITHUB_REPOSITORY" --pattern images.json --dir stock
+            echo "tag=${latest}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Bake
+        env:
+          STOCK_RELEASE: ${{ steps.stock.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          builders/bake.sh native inputs/kernel inputs/install.sh inputs/slugs.json \
+            "$STOCK_RELEASE" stock/images.json "$SLUG" 2>&1 | tee logs/bake.log
+      - name: Verify
+        run: python3 -I builders/release.py verify --slugs inputs/slugs.json native "$SLUG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.slug }}
+          path: native/${{ matrix.slug }}
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: logs-${{ matrix.slug }}
+          path: |
+            logs
+            native/${{ matrix.slug }}/logs
+            native/.${{ matrix.slug }}.*/logs
+            /mnt/builders/ghostrack-renter-native.*/${{ matrix.slug }}/*.log
+            /mnt/builders/ghostrack-renter-native.*/${{ matrix.slug }}/*/*.log
+          retention-days: 7
+          include-hidden-files: true
+          if-no-files-found: warn
+          overwrite: true
+
+  # Pushes the bakes that passed and writes builder-images.json for them;
+  # with none, it writes nothing.
+  builders-publish:
+    needs: [prepare, images, builder-inputs, builders]
+    # Also when some legs failed: the others are published.
+    if: ${{ !cancelled() && needs.prepare.outputs.publish == 'true' && needs.images.result == 'success' && needs.builder-inputs.result == 'success' && needs.builders.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      count: ${{ steps.gather.outputs.count }}
+      missing: ${{ steps.gather.outputs.missing }}
+    env:
+      TMPDIR: /mnt/builders
+      TAG: images-${{ needs.prepare.outputs.date }}-${{ needs.prepare.outputs.number }}
+      KERNEL: ${{ needs.builder-inputs.outputs.kernel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends skopeo jq
+      - name: Make the scratch space
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$TMPDIR"
+          sudo chown "$(id -u):$(id -g)" "$TMPDIR"
+          free=$(df --output=avail -B1 "$TMPDIR" | tail -n 1)
+          if (( free < 40 * 1024 ** 3 )); then
+            echo "$TMPDIR has $(( free / 1024 ** 3 )) GiB free; the bakes need 40 GiB" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          path: /mnt/builders/artifacts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: builder-inputs
+          path: inputs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stock-images
+          path: stock
+      - name: Gather the bakes
+        id: gather
+        run: |
+          set -euo pipefail
+          native=$TMPDIR/native
+          mkdir "$native"
+          for artifact in "$TMPDIR"/artifacts/native-*; do
+            [[ -d ${artifact} ]] || continue
+            mv -T "${artifact}" "${native}/${artifact##*/native-}"
+          done
+          present=$(find "$native" -mindepth 1 -maxdepth 1 -printf '%f\n' | jq -R . | jq -sc 'sort')
+          echo "Baked: ${present}"
+          echo "count=$(jq length <<< "${present}")" >> "$GITHUB_OUTPUT"
+          echo "missing=$(jq -r --argjson present "${present}" '.images | keys - $present | join(", ")' inputs/slugs.json)" >> "$GITHUB_OUTPUT"
+      - name: Publish the builder images
+        if: steps.gather.outputs.count != '0'
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$REGISTRY_TOKEN" | skopeo login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          trap 'skopeo logout ghcr.io' EXIT
+          # The bakes must be of this release's images.json, these bytes,
+          # and of the kernel the inputs named.
+          expected=(--native-dir "$TMPDIR/native" --slugs inputs/slugs.json --expected-stock-release "$TAG"
+            --expected-stock-sha256 "$(sha256sum < stock/images.json | cut -d' ' -f1)"
+            --expected-kernel-identity "$KERNEL")
+          python3 -I builders/release.py publish "${expected[@]}"
+          python3 -I builders/release.py write "${expected[@]}" --output builder-images.json
+          cat builder-images.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.gather.outputs.count != '0'
+        with:
+          name: builder-images.json
+          path: builder-images.json
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: [prepare, images, builders-publish]
+    # The stock images are released whatever became of the builder images.
+    if: ${{ !cancelled() && needs.prepare.outputs.publish == 'true' && needs.images.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      DATE: ${{ needs.prepare.outputs.date }}
+      NUMBER: ${{ needs.prepare.outputs.number }}
+      BUILDERS: ${{ needs.builders-publish.result == 'success' && needs.builders-publish.outputs.count || '0' }}
+      MISSING: ${{ needs.builders-publish.outputs.missing }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stock-images
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.BUILDERS != '0'
+        with:
+          name: builder-images.json
+      - name: Check builder-images.json
+        if: env.BUILDERS != '0'
+        run: |
+          set -euo pipefail
+          tag="images-${DATE}-${NUMBER}"
+          # The platform's refresh reads at most 64 KiB of it.
+          (( $(stat -c %s builder-images.json) <= 65536 )) || { echo "builder-images.json is over 64 KiB" >&2; exit 1; }
+          sha=$(sha256sum < images.json | cut -d' ' -f1)
+          jq -e --arg tag "${tag}" --arg sha "${sha}" \
+            '.stock_release == $tag and .stock_asset_sha256 == $sha and (.native | length > 0)' builder-images.json > /dev/null \
+            || { echo "builder-images.json is not of ${tag} and this images.json" >&2; exit 1; }
+          jq -r '.native[] | .reference + " " + .digest' builder-images.json | while read -r reference digest; do
+            [[ ${reference} == "ghcr.io/ghostrack-io/custom-builder@${digest}" ]] \
+              || { echo "${reference} is not custom-builder@${digest}" >&2; exit 1; }
+            shown=sha256:$(skopeo inspect --raw --no-creds "docker://${reference}" | sha256sum | cut -d' ' -f1)
+            [[ ${shown} == "${digest}" ]] || { echo "${reference} serves ${shown}" >&2; exit 1; }
+          done
+      - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag="images-${DATE}-${NUMBER}"
+          # A draft has no tag yet: one an earlier attempt left is deleted.
+          for id in $(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq ".[] | select(.draft and .tag_name == \"${tag}\") | .id"); do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
+          done
           # gh would attach a release to a tag that exists already, at the
           # commit it names: refuse instead.
           existing=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${tag}" \
@@ -295,5 +604,25 @@ jobs:
           if [[ -s carried.txt ]]; then
             notes+=" Their builds failed, so these are carried from an earlier release: $(cat carried.txt)."
           fi
-          gh release create "$tag" images.json --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          if [[ ${BUILDERS} != 0 ]]; then
+            notes+=" Builder images: ${BUILDERS} from this release's stock, in builder-images.json."
+            if [[ -n ${MISSING} ]]; then
+              notes+=" Not rebuilt: ${MISSING}."
+            fi
+          else
+            notes+=" Builder images: none."
+          fi
+          gh release create "$tag" images.json --draft --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Images ${DATE} #${NUMBER}" --notes "${notes}"
+          id=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq ".[] | select(.draft and .tag_name == \"${tag}\") | .id")
+          [[ ${id} =~ ^[0-9]+$ ]] || { echo "no single draft of ${tag}: ${id}" >&2; exit 1; }
+          # Published only whole; a failure deletes the draft, so a rerun
+          # starts clean.
+          if ! { if [[ -f builder-images.json ]]; then
+                   gh release upload "$tag" builder-images.json --repo "$GITHUB_REPOSITORY"
+                 fi && gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest; }; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}" || true
+            echo "${tag} was not published; its draft is deleted" >&2
+            exit 1
+          fi
