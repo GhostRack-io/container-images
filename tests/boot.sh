@@ -30,6 +30,8 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/lib.sh
 . "${repo}/scripts/lib.sh"
+# shellcheck source=scripts/boot-lib.sh
+. "${repo}/scripts/boot-lib.sh"
 
 usage() {
     echo "usage: tests/boot.sh --kernel DIR [NAME[:VERSION]...]" >&2
@@ -58,9 +60,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ -n ${kernel_dir} ]] || usage
-kernel=${kernel_dir}/bzImage
-initrd=${kernel_dir}/initramfs.cpio.zst
-[[ -f ${kernel} && -f ${initrd} ]] || die "no bzImage and initramfs.cpio.zst in ${kernel_dir}"
+[[ -f ${kernel_dir}/bzImage && -f ${kernel_dir}/initramfs.cpio.zst ]] || die "no bzImage and initramfs.cpio.zst in ${kernel_dir}"
 for tool in podman qemu-system-x86_64 mkfs.ext4 ssh ssh-keygen timeout python3; do
     command -v "${tool}" > /dev/null || die "${tool} is not installed"
 done
@@ -85,7 +85,6 @@ trap cleanup EXIT
 # A throwaway key: the account's key, which the platform's init writes to
 # root's authorized_keys.
 ssh-keygen -q -t ed25519 -N '' -C boot-test -f "${work}/key"
-public_key=$(cat "${work}/key.pub")
 
 failures=0
 image_failures=0
@@ -93,37 +92,6 @@ fail() {
     echo "  FAIL: $*"
     failures=$((failures + 1))
     image_failures=$((image_failures + 1))
-}
-
-# cpu_model LEVEL: QEMU's oldest CPU model with every feature of x86-64
-# level LEVEL, and nothing of the next. PCID is no part of any level, and
-# a nested KVM guest may lack it, which `enforce` refuses.
-cpu_model() {
-    case $1 in
-        1) echo kvm64 ;;
-        2) echo Nehalem ;;
-        3) echo Haswell-noTSX,-pcid ;;
-        4) echo Skylake-Server-noTSX-IBRS,-pcid ;;
-        *) die "no CPU model for x86-64 level $1" ;;
-    esac
-}
-
-# free_port: a TCP port on 127.0.0.1 nothing listens on.
-free_port() {
-    python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
-}
-
-# make_disk IMAGE DISK: an ext4 disk holding the image's files, owned as
-# in the image.
-make_disk() {
-    # shellcheck disable=SC2016 # expanded by the inner shell
-    podman unshare sh -euc '
-        mount=$(podman image mount "$1")
-        status=0
-        mkfs.ext4 -q -F -L root -d "${mount}" "$2" "$3" > /dev/null || status=$?
-        podman image unmount "$1" > /dev/null
-        exit "${status}"
-    ' sh "$1" "$2" "${disk_size}"
 }
 
 # compressed_mib IMAGE: the image's size as a registry stores it: its
@@ -144,21 +112,10 @@ PYTHON
     rm -rf "${work}/oci"
 }
 
-# ssh_run [timeout SECONDS] [tty] [COMMAND...]: SSH as root in the instance.
-ssh_run() {
-    local limit=() tty=()
-    if [[ ${1:-} == timeout ]]; then
-        limit=(timeout "$2")
-        shift 2
-    fi
-    if [[ ${1:-} == tty ]]; then
-        tty=(-tt)
-        shift
-    fi
-    "${limit[@]}" ssh "${tty[@]}" -q -i "${work}/key" -p "${port}" \
-        -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=3 \
-        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-        root@127.0.0.1 "$@"
+# instance_ssh [timeout SECONDS] [tty] [COMMAND...]: SSH as root in the
+# instance.
+instance_ssh() {
+    ssh_run "${work}/key" "${port}" /dev/null "$@"
 }
 
 # The checks inside an instance, as POSIX sh; the arguments: the init
@@ -276,34 +233,12 @@ boot_instance() {
     local name=$1 disk=$2 memory=$3 cpu=$4 init=$5 stop_signal=$6 hostname=$7 mirrors=${8:-}
     case_dir=${work}/${name}
     mkdir -p "${case_dir}"
-    port=$(free_port)
-    python3 - "${stop_signal}" "${public_key}" > "${case_dir}/config.json" << 'PYTHON'
-import json, sys
-print(json.dumps({"version": 3, "argv": ["/sbin/init"], "init_system": True,
-                  "stop_signal": int(sys.argv[1]),
-                  "authorized_keys": {"user": "root", "keys": [sys.argv[2]]}}))
-PYTHON
-    local cmdline="console=ttyS0 quiet gh.v=3 gh.hostname=${hostname} gh.ip4=10.115.0.15/24 gh.gw4=10.115.0.1 gh.dns=10.115.0.3 gh.vsock=1024"
-    timeout "${machine_timeout}" qemu-system-x86_64 \
-        -M pc -enable-kvm -cpu "${cpu},enforce" -m "${memory}" -smp 1 -nodefaults -no-user-config \
-        -display none -no-reboot \
-        -kernel "${kernel}" -initrd "${initrd}" -append "${cmdline}" \
-        -serial "file:${case_dir}/serial.log" \
-        -device virtio-serial-pci,id=serial0 \
-        -chardev "file,id=hvc,path=${case_dir}/hvc.log" \
-        -device virtconsole,chardev=hvc \
-        -drive "file=${disk},format=raw,if=none,id=disk" \
-        -device virtio-blk-pci,drive=disk \
-        -netdev "user,id=net0,net=10.115.0.0/24,host=10.115.0.1,dns=10.115.0.3,hostfwd=tcp:127.0.0.1:${port}-10.115.0.15:22" \
-        -device virtio-net-pci,netdev=net0 \
-        -object rng-random,id=rng0,filename=/dev/urandom \
-        -device virtio-rng-pci,rng=rng0 \
-        -fw_cfg "name=opt/gigahost/config,file=${case_dir}/config.json" &
-    qemu_pid=$!
+    boot_machine qemu_pid port "${case_dir}" "${kernel_dir}" "${disk}" raw "${cpu}" "${memory}" 1 \
+        "${machine_timeout}" "${hostname}" "${stop_signal}" "${work}/key.pub" inherit
     local waited=0 up=
     while [[ ${waited} -lt $((ssh_wait_seconds * 2)) ]]; do
         kill -0 "${qemu_pid}" 2> /dev/null || break
-        if ssh_run true 2> /dev/null; then
+        if instance_ssh true 2> /dev/null; then
             up=1
             break
         fi
@@ -318,17 +253,17 @@ PYTHON
         show_logs
         return
     fi
-    ssh_run sh -s "${init}" "${mirrors}" <<< "${inside}" > "${case_dir}/inside.txt" 2>&1 || true
+    instance_ssh sh -s "${init}" "${mirrors}" <<< "${inside}" > "${case_dir}/inside.txt" 2>&1 || true
     local login
-    login=$(TERM=xterm ssh_run timeout 10 tty <<< '[ -t 0 ] && exit 0' 2>&1) || fail "${name}: interactive SSH login failed"
+    login=$(TERM=xterm instance_ssh timeout 10 tty <<< '[ -t 0 ] && exit 0' 2>&1) || fail "${name}: interactive SSH login failed"
     [[ ${login} == *"_____"*"_____"* && ${login} == *$'\e[1;95m'* ]] \
         || fail "${name}: interactive SSH did not show the colored login wordmark"
     [[ ${login} == *"  CPU "* && ${login} == *"  OS "* ]] \
         || fail "${name}: interactive SSH did not show CPU and OS"
-    [[ $(ssh_run 'printf login-check') == login-check ]] \
+    [[ $(instance_ssh 'printf login-check') == login-check ]] \
         || fail "${name}: a noninteractive SSH command printed login output"
     # The instance powers itself off; the session may end before it answers.
-    ssh_run timeout 20 poweroff > /dev/null 2>&1 || true
+    instance_ssh timeout 20 poweroff > /dev/null 2>&1 || true
     waited=0
     while kill -0 "${qemu_pid}" 2> /dev/null && [[ ${waited} -lt $((poweroff_wait_seconds * 2)) ]]; do
         sleep 0.5
@@ -420,7 +355,7 @@ while IFS=$'\t' read -r -u 3 name version family init stop_signal _base display_
     echo "boot.sh: ${image} (${display_name})"
     podman image exists "${image}" || { fail "${image} is not built"; continue; }
     slug=${name}-${version//./-}
-    make_disk "${image}" "${work}/${slug}.img"
+    make_disk "${work}/${slug}.img" "${disk_size}" "${image}"
     cp --sparse=always "${work}/${slug}.img" "${work}/${slug}-a.img"
     mv "${work}/${slug}.img" "${work}/${slug}-b.img"
     if [[ ${family} == arch ]]; then
@@ -434,6 +369,7 @@ while IFS=$'\t' read -r -u 3 name version family init stop_signal _base display_
 
     # A first instance, a second one from a fresh disk on the oldest CPU
     # the image is for, the first again.
+    oldest_cpu=$(cpu_model "${level}") || die "no CPU model for x86-64 level ${level}"
     boot_instance "${slug}-a" "${work}/${slug}-a.img" "${memory_mib}" host "${init}" "${stop_signal}" "${slug}-a"
     a_dir=${case_dir}
     boot_seconds=$(value boot_seconds)
@@ -442,7 +378,7 @@ while IFS=$'\t' read -r -u 3 name version family init stop_signal _base display_
     a_key=$(value hostkey)
     a_id=$(value machine_id)
     a_pacman=$(value pacman_secret)
-    boot_instance "${slug}-b" "${work}/${slug}-b.img" "${memory_mib}" "$(cpu_model "${level}")" "${init}" "${stop_signal}" "${slug}-b"
+    boot_instance "${slug}-b" "${work}/${slug}-b.img" "${memory_mib}" "${oldest_cpu}" "${init}" "${stop_signal}" "${slug}-b"
     [[ -n ${a_key} && $(value hostkey) != "${a_key}" ]] || fail "${slug}: two instances have the same host key"
     if [[ ${init} == systemd ]]; then
         [[ -n ${a_id} && $(value machine_id) != "${a_id}" ]] || fail "${slug}: two instances have the same machine ID"
