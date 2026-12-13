@@ -1,0 +1,4 @@
+ARG BASE
+FROM ${BASE}
+RUN --mount=type=bind,source=.,target=/run/ghostrack-builder-input \
+    sh /run/ghostrack-builder-input/install.sh
