@@ -563,16 +563,27 @@ jobs:
           name: builder-images.json
       # At most 64 KiB (what the platform's refresh reads), of this tag and
       # this images.json, and each reference served anonymously by its
-      # digest; a read that fails is tried again.
+      # digest; a read that fails is tried again. A file that fails is left
+      # out: the stock images are released without it.
       - name: Check builder-images.json
+        id: check
         if: env.BUILDERS != '0'
+        continue-on-error: true
         run: python3 -I builders/release.py check --release "images-${DATE}-${NUMBER}" --images images.json builder-images.json
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
+          CHECKED: ${{ steps.check.outcome }}
         run: |
           set -euo pipefail
           tag="images-${DATE}-${NUMBER}"
+          refused=
+          if [[ ${BUILDERS} != 0 && ${CHECKED} != success ]]; then
+            echo "builder-images.json failed its check: the stock images are released without it" >&2
+            mv builder-images.json builder-images.refused.json
+            BUILDERS=0
+            refused=" (builder-images.json failed its check)"
+          fi
           # A draft has no tag yet: one an earlier attempt left is deleted.
           for id in $(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
               --jq ".[] | select(.draft and .tag_name == \"${tag}\") | .id"); do
@@ -596,7 +607,7 @@ jobs:
               notes+=" Not rebuilt: ${MISSING}."
             fi
           else
-            notes+=" Builder images: none."
+            notes+=" Builder images: none${refused}."
           fi
           gh release create "$tag" images.json --draft --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Images ${DATE} #${NUMBER}" --notes "${notes}"
