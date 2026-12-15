@@ -85,7 +85,7 @@ if [ -z "${GHOSTRACK_NETWORK_SHOWN:-}" ]; then
             '
         }
 
-        # Keep a single proxy-independent request, with a one-second budget.
+        # Allow extra time for HTTPS setup on the public request.
         guest_network() {
             url='http://169.254.169.42/v1/network.txt?view=login'
             if command -v curl >/dev/null 2>&1; then
@@ -98,7 +98,7 @@ if [ -z "${GHOSTRACK_NETWORK_SHOWN:-}" ]; then
                     done_marker=$(printf '\n:ok:')
                     response=$(
                         {
-                            curl -q --noproxy '*' --proto '=https' --max-filesize 2048 -fsm 1 \
+                            curl -q --noproxy '*' --proto '=https' --max-filesize 2048 -fsm 3 \
                                 "https://api.ghostrack.io/v1/guest-info/$uuid/login" 2>/dev/null &&
                                 printf '%s' "$done_marker"
                         } | head -c 2053
