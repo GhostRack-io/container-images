@@ -12,6 +12,11 @@ build=$(dirname "$0")
 install -d -m 0755 /etc/profile.d
 install -m 0644 "${build}/guest-login.sh" /etc/profile.d/ghostrack-network.sh
 
+# The login profile can read the current guest UUID without root.
+install -d -m 0755 /etc/tmpfiles.d
+printf '%s\n' 'C- /run/ghostrack-instance-id 0444 root root - /sys/class/dmi/id/product_uuid' \
+    >/etc/tmpfiles.d/ghostrack-instance-id.conf
+
 install -d -m 0755 /etc/ssh/sshd_config.d
 install -m 0644 "${build}/sshd-ghostrack.conf" /etc/ssh/sshd_config.d/00-ghostrack.conf
 

@@ -74,10 +74,40 @@ if [ -z "${GHOSTRACK_NETWORK_SHOWN:-}" ]; then
         wordmark ' \_____|_|  |_|\____/|_____/   |_|  ' "|_|  \\_\\/_/    \\_\\\\_____|_|\\_\\"
         printf '\n'
 
+        guest_uuid() {
+            head -c 38 "$1" 2>/dev/null | LC_ALL=C awk '
+                NR == 1 && length($0) == 36 && /^[[:xdigit:]-]+$/ &&
+                    split($0, part, "-") == 5 &&
+                    length(part[1]) == 8 && length(part[2]) == 4 &&
+                    length(part[3]) == 4 && length(part[4]) == 4 &&
+                    length(part[5]) == 12 { uuid=tolower($0) }
+                END { if (NR == 1 && uuid != "") print uuid }
+            '
+        }
+
         # Keep a single proxy-independent request, with a one-second budget.
         guest_network() {
             url='http://169.254.169.42/v1/network.txt?view=login'
             if command -v curl >/dev/null 2>&1; then
+                uuid=$(guest_uuid /run/ghostrack-instance-id)
+                [ -n "$uuid" ] || uuid=$(guest_uuid /sys/class/dmi/id/product_uuid)
+                if [ -n "$uuid" ]; then
+                    # Only pass a complete successful body to the banner.
+                    # Cap the pipe too, for curl versions whose filesize
+                    # check needs Content-Length.
+                    done_marker=$(printf '\n:ok:')
+                    response=$(
+                        {
+                            curl -q --noproxy '*' --proto '=https' --max-filesize 2048 -fsm 1 \
+                                "https://api.ghostrack.io/v1/guest-info/$uuid/login" 2>/dev/null &&
+                                printf '%s' "$done_marker"
+                        } | head -c 2053
+                    )
+                    case "$response" in
+                        *"$done_marker") printf '%s' "${response%"$done_marker"}" ;;
+                    esac
+                    return
+                fi
                 curl --noproxy '*' -fsm 1 "$url" 2>/dev/null
             elif command -v wget >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
                 timeout 1 env -u http_proxy -u HTTP_PROXY -u all_proxy -u ALL_PROXY wget -qT 1 -O - "$url" 2>/dev/null

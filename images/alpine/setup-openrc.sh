@@ -29,6 +29,22 @@ grep -q -x 'rc_provide="net"' /etc/rc.conf || echo 'rc_provide="net"' >> /etc/rc
 install -d -m 0755 /etc/profile.d
 install -m 0644 "${build}/common/guest-login.sh" /etc/profile.d/ghostrack-network.sh
 
+# Use the current runtime UUID before default-runlevel logins.
+cat >/etc/init.d/ghostrack-instance-id <<'OPENRC'
+#!/sbin/openrc-run
+description="Publish the guest instance UUID for logins"
+depend() {
+    after bootmisc
+    before sshd
+}
+start() {
+    local uuid=/sys/class/dmi/id/product_uuid
+    [ ! -r "$uuid" ] || install -m 0444 "$uuid" /run/ghostrack-instance-id || :
+}
+OPENRC
+chmod 0755 /etc/init.d/ghostrack-instance-id
+rc-update add ghostrack-instance-id boot
+
 install -d -m 0755 /etc/ssh/sshd_config.d
 install -m 0644 "${build}/common/sshd-ghostrack.conf" /etc/ssh/sshd_config.d/00-ghostrack.conf
 
