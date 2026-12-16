@@ -8,7 +8,7 @@ artifacts=$2
 work=$(mktemp -d "${TMPDIR:-/tmp}/nixos.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 git -C "$work" init -q source
-git -C "$work/source" -c core.hooksPath=/dev/null fetch --no-tags --depth 1 "$source_url" 1c6e7bac625060581fd28b1f64659279ca44017e
+git -C "$work/source" -c core.hooksPath=/dev/null fetch --no-tags --depth 1 "$source_url" c66713607a8fe2e7f59f104d667f606350cc8899
 git -C "$work/source" switch --quiet --detach FETCH_HEAD
 
 "$repo/builders/kernel.sh" fetch "$work/inputs"

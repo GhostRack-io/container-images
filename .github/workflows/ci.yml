@@ -122,6 +122,8 @@ jobs:
           builders/runner.sh scratch
           echo "TMPDIR=$TMPDIR" >> "$GITHUB_ENV"
       - name: Build
+        env:
+          NIXOS_METADATA_TOKEN: ${{ startsWith(matrix.image, 'nixos:') && github.token || '' }}
         run: scripts/build.sh "$SELECTED"
       - name: Structure tests
         run: tests/structure.sh "$SELECTED"
