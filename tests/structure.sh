@@ -70,7 +70,7 @@ sh -n "${profile}" || fail "invalid guest login profile"
 for path in /boot/vmlinuz /usr/sbin/NetworkManager /usr/bin/cloud-init /etc/netplan /usr/sbin/chronyd /usr/sbin/dhclient; do
     [ -e "${path}" ] && fail "${path} is in the image"
 done
-for tool in ip ping curl less vi ps sudo crontab ssh-keygen; do
+for tool in ip ping curl less vi ps sudo crontab ssh-keygen fstrim; do
     command -v "${tool}" > /dev/null || fail "no ${tool}"
 done
 [ -f /etc/ssl/certs/ca-certificates.crt ] || [ -f /etc/pki/tls/certs/ca-bundle.crt ] || fail "no CA certificates"
@@ -89,9 +89,17 @@ if [ "${init}" = systemd ]; then
     else
         enabled="sshd.service crond.service"
     fi
-    for unit in ${enabled}; do
+    for unit in ${enabled} fstrim.timer; do
         [ "$(systemctl is-enabled "${unit}" 2> /dev/null)" = enabled ] || fail "${unit} is not enabled"
     done
+    [ "$(cat /etc/systemd/system/fstrim.timer.d/ghostrack.conf)" = "[Unit]
+Description=Discard unused filesystem blocks once a day
+
+[Timer]
+OnCalendar=
+OnCalendar=daily
+RandomizedDelaySec=100min
+Persistent=true" ] || fail "fstrim.timer does not use the daily staggered schedule"
     # (systemctl cat needs a running systemd; is-enabled reads the files.)
     for unit in ssh.socket dnf-makecache.timer; do
         if [ -e "/usr/lib/systemd/system/${unit}" ] || [ -e "/lib/systemd/system/${unit}" ]; then
@@ -103,6 +111,10 @@ else
     for service in sshd crond; do
         [ -e "/etc/runlevels/default/${service}" ] || fail "${service} is not in the default runlevel"
     done
+    [ -x /usr/local/sbin/ghostrack-fstrim ] || fail "no executable Alpine trim script"
+    [ -x /sbin/fstrim ] || fail "no packaged Alpine fstrim"
+    [ "$(grep -cxF "0 0 * * * /usr/local/sbin/ghostrack-fstrim" /etc/crontabs/root)" = 1 ] \
+        || fail "the Alpine trim job is missing or repeated"
     for level in /etc/runlevels/*; do
         [ -e "${level}/networking" ] && fail "networking is in the runlevel ${level##*/}"
     done

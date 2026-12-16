@@ -132,6 +132,9 @@ settled() {
 if [ "${init}" = systemd ]; then
     state=$(systemctl is-system-running --wait 2> /dev/null)
     echo "state ${state}"
+    if systemctl is-enabled --quiet fstrim.timer && systemctl is-active --quiet fstrim.timer; then
+        echo "trim_schedule ok"
+    fi
     echo "boot_seconds $(systemctl show -p FinishTimestampMonotonic --value | awk "{ printf \"%.1f\", \$1 / 1000000 }")"
     systemctl list-units --failed --no-legend --plain 2> /dev/null | awk "{ print \"failed\", \$1 }"
     for unit in cron.service crond.service cronie.service; do
@@ -154,6 +157,10 @@ else
     done
     rc-status --crashed 2> /dev/null | awk "NF { print \"failed\", \$1 }"
     if pidof crond > /dev/null; then echo "cron_daemon active"; else echo "cron_daemon inactive"; fi
+    if [ -x /usr/local/sbin/ghostrack-fstrim ] && [ -e /etc/runlevels/default/crond ] \
+        && [ "$(grep -cxF "0 0 * * * /usr/local/sbin/ghostrack-fstrim" /etc/crontabs/root)" = 1 ]; then
+        echo "trim_schedule ok"
+    fi
     # A service that needs net, as packaged daemons do, starts.
     printf "%s\n" "#!/sbin/openrc-run" "depend() { need net; }" "start() { return 0; }" > /etc/init.d/ghostrack-needs-net
     chmod 755 /etc/init.d/ghostrack-needs-net
@@ -168,7 +175,22 @@ fi
 echo "uptime $(cut -d" " -f1 /proc/uptime)"
 echo "pid1 $(cat /proc/1/comm)"
 echo "mem_available_kib $(awk "/^MemAvailable:/ { print \$2 }" /proc/meminfo)"
-if printf "@daily true\n" | crontab - 2> /dev/null && crontab -l 2> /dev/null | grep -q -x "@daily true" && crontab -r 2> /dev/null; then
+had_crontab=no
+if old_crontab=$(crontab -l 2> /dev/null && printf .); then
+    old_crontab=${old_crontab%.}
+    had_crontab=yes
+fi
+cron_proof=no
+if printf "%s\n@daily true\n" "${old_crontab}" | crontab - 2> /dev/null \
+    && crontab -l 2> /dev/null | grep -q -x "@daily true"; then
+    cron_proof=yes
+fi
+if [ "${had_crontab}" = yes ]; then
+    printf "%s" "${old_crontab}" | crontab - 2> /dev/null || cron_proof=no
+else
+    crontab -r 2> /dev/null || cron_proof=no
+fi
+if [ "${cron_proof}" = yes ]; then
     echo "crontab ok"
 else
     echo "crontab fail"
@@ -234,7 +256,7 @@ boot_instance() {
     case_dir=${work}/${name}
     mkdir -p "${case_dir}"
     boot_machine qemu_pid port "${case_dir}" "${kernel_dir}" "${disk}" raw "${cpu}" "${memory}" 1 \
-        "${machine_timeout}" "${hostname}" "${stop_signal}" "${work}/key.pub" inherit
+        "${machine_timeout}" "${hostname}" "${stop_signal}" "${work}/key.pub" inherit "${init}"
     local waited=0 up=
     while [[ ${waited} -lt $((ssh_wait_seconds * 2)) ]]; do
         kill -0 "${qemu_pid}" 2> /dev/null || break
@@ -299,6 +321,7 @@ check_instance() {
     esac
     [[ $(value cron_daemon) == active ]] || fail "${name}: cron is $(value cron_daemon)"
     [[ $(value crontab) == ok ]] || fail "${name}: crontab does not work"
+    [[ $(value trim_schedule) == ok ]] || fail "${name}: the trim schedule is not enabled and active"
     [[ $(value hostname) == "${hostname}" ]] || fail "${name}: the host name is $(value hostname), not ${hostname}"
     [[ $(value eth0) == 10.115.0.15/24 ]] || fail "${name}: eth0 has $(value eth0)"
     [[ $(value route) == "default via 10.115.0.1 dev eth0"* ]] || fail "${name}: the default route is $(value route)"

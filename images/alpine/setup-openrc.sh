@@ -20,6 +20,18 @@ for service in killprocs savecache; do
     rc-update add "${service}" shutdown
 done
 
+install -d -m 0755 /usr/local/sbin
+cat > /usr/local/sbin/ghostrack-fstrim <<'EOF'
+#!/bin/sh
+set -eu
+jitter=$(od -An -N2 -tu2 /dev/urandom)
+sleep "$((jitter % 6000))"
+exec /sbin/fstrim --quiet-unsupported /
+EOF
+chmod 0755 /usr/local/sbin/ghostrack-fstrim
+trim_job='0 0 * * * /usr/local/sbin/ghostrack-fstrim'
+grep -qxF "${trim_job}" /etc/crontabs/root || printf '%s\n' "${trim_job}" >> /etc/crontabs/root
+
 # The platform's init has brought the network up, so OpenRC is told that
 # net is provided: a service that needs net (i2pd, for one) then starts
 # without the networking service, which has no /etc/network/interfaces.

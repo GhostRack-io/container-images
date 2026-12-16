@@ -27,6 +27,19 @@ while read -r unit; do
     ln -sfn /dev/null "/etc/systemd/system/${unit}"
 done < "${build}/masked-units"
 
+install -d -m 0755 /etc/systemd/system/fstrim.timer.d
+cat > /etc/systemd/system/fstrim.timer.d/ghostrack.conf <<'EOF'
+[Unit]
+Description=Discard unused filesystem blocks once a day
+
+[Timer]
+OnCalendar=
+OnCalendar=daily
+RandomizedDelaySec=100min
+Persistent=true
+EOF
+systemctl enable fstrim.timer
+
 case ${family} in
     debian | ubuntu)
         # Debian's and Ubuntu's sshd needs its host keys before it starts;

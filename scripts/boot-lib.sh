@@ -45,7 +45,7 @@ make_disk() {
 }
 
 # boot_machine PID_VAR PORT_VAR CASE_DIR KERNEL_DIR DISK FORMAT CPU MEMORY_MIB
-#              SMP TIMEOUT HOSTNAME STOP_SIGNAL PUBLIC_KEY_FILE QEMU_OUTPUT
+#              SMP TIMEOUT HOSTNAME STOP_SIGNAL PUBLIC_KEY_FILE QEMU_OUTPUT [PROFILE]
 # Starts QEMU in the background, ended after TIMEOUT seconds, and sets the
 # caller's variables PID_VAR and PORT_VAR to its process and to the local
 # port forwarded to the guest's port 22.
@@ -55,19 +55,26 @@ make_disk() {
 #   CPU          a QEMU CPU model (cpu_model), with every feature enforced
 #   HOSTNAME     the guest's host name; STOP_SIGNAL the init's stop signal
 #   PUBLIC_KEY_FILE  the key root's authorized_keys gets
-#   QEMU_OUTPUT  "log" for CASE_DIR/qemu.log, "inherit" for the caller's
+#   QEMU_OUTPUT  "log" for CASE_DIR/qemu.log, "inherit" for the caller's output
+#   PROFILE      "systemd" or "openrc" for stock disks that pass discard
 # The config goes out under the fw_cfg names of current and older kernels.
 boot_machine() {
     local bm_pid_var=$1 bm_port_var=$2 bm_case_dir=$3 bm_kernel_dir=$4 bm_disk=$5 bm_format=$6 bm_cpu=$7 bm_memory=$8
     local bm_smp=$9 bm_timeout=${10} bm_hostname=${11} bm_stop_signal=${12} bm_public_key_file=${13} bm_output=${14}
-    local bm_port bm_cmdline
+    local bm_profile=${15:-} bm_discard='' bm_port bm_cmdline
+    if [[ ${bm_profile} == systemd || ${bm_profile} == openrc ]]; then
+        bm_discard=,discard=unmap
+    fi
     bm_port=$(free_port)
-    python3 -I - "${bm_stop_signal}" "${bm_public_key_file}" > "${bm_case_dir}/config.json" << 'PYTHON'
+    python3 -I - "${bm_stop_signal}" "${bm_public_key_file}" "${bm_profile}" > "${bm_case_dir}/config.json" << 'PYTHON'
 import json, sys
 key = open(sys.argv[2]).read().rstrip("\n")
-print(json.dumps({"version": 3, "argv": ["/sbin/init"], "init_system": True,
-                  "stop_signal": int(sys.argv[1]),
-                  "authorized_keys": {"user": "root", "keys": [key]}}))
+config = {"version": 3, "argv": ["/sbin/init"], "init_system": True,
+          "stop_signal": int(sys.argv[1]),
+          "authorized_keys": {"user": "root", "keys": [key]}}
+if sys.argv[3] == "systemd":
+    config["env"] = ["container="]
+print(json.dumps(config))
 PYTHON
     bm_cmdline="console=ttyS0 quiet gh.v=3 gh.hostname=${bm_hostname} gh.ip4=10.115.0.15/24 gh.gw4=10.115.0.1 gh.dns=10.115.0.3 gh.vsock=1024"
     # shellcheck disable=SC2054 # QEMU options take commas
@@ -80,7 +87,7 @@ PYTHON
         -device virtio-serial-pci,id=serial0
         -chardev "file,id=hvc,path=${bm_case_dir}/hvc.log"
         -device virtconsole,chardev=hvc
-        -drive "file=${bm_disk},format=${bm_format},if=none,id=disk"
+        -drive "file=${bm_disk},format=${bm_format},if=none,id=disk${bm_discard}"
         -device virtio-blk-pci,drive=disk
         -netdev "user,id=net0,net=10.115.0.0/24,host=10.115.0.1,dns=10.115.0.3,hostfwd=tcp:127.0.0.1:${bm_port}-10.115.0.15:22"
         -device virtio-net-pci,netdev=net0
