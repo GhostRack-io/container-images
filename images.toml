@@ -152,3 +152,14 @@ stop_signal = 37
 base = "docker.io/library/archlinux:base@sha256:d4594bb2300cba11f41c2f27923eb56f63d9988909c402f9c95517d1e362c899"
 minimum_memory_bytes = 268_435_456 # 256 MiB
 x86_64_level = 1
+
+[[image]]
+name = "nixos"
+version = "26.11"
+display_name = "NixOS 26.11"
+family = "nixos"
+init = "systemd"
+stop_signal = 37
+flake = "https://github.com/GhostRack-io/nixos-ghostrack.git"
+minimum_memory_bytes = 268_435_456 # 256 MiB
+x86_64_level = 1

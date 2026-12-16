@@ -205,9 +205,9 @@ while IFS=$'\t' read -r -u 3 name version family init stop_signal _base display_
         fail "${image} is not built (scripts/build.sh ${name}:${version})"
         continue
     fi
-    problems=$(python3 - "${version}" "${display_name}" "${init}" "${stop_signal}" "${memory}" "${level}" 3<<< "${config}" << 'PYTHON'
+    problems=$(python3 - "${version}" "${display_name}" "${init}" "${stop_signal}" "${memory}" "${level}" "${family}" 3<<< "${config}" << 'PYTHON'
 import json, os, signal, sys
-version, title, init, stop, memory, level = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], sys.argv[6]
+version, title, init, stop, memory, level, family = (*sys.argv[1:4], int(sys.argv[4]), *sys.argv[5:])
 image = json.load(os.fdopen(3))[0]
 config = image.get("Config") or {}
 labels = config.get("Labels") or {}
@@ -220,14 +220,14 @@ want = {
     "io.ghostrack.minimum-memory-bytes": memory,
     "io.ghostrack.x86-64-level": level,
 }
-for key, value in want.items():
+for key, value in want.items() if family != "nixos" else ():
     if labels.get(key) != value:
         print(f"label {key} is {labels.get(key)!r}, not {value!r}")
 if config.get("Cmd") != ["/sbin/init"] or config.get("Entrypoint"):
     print(f"the command is {config.get('Entrypoint')} {config.get('Cmd')}, not /sbin/init alone")
 names = {"SIGRTMIN+3": signal.SIGRTMIN + 3, "SIGUSR2": signal.SIGUSR2}
 got = config.get("StopSignal", "")
-if names.get(got, -1) != stop:
+if names.get(got, int(got) if family == "nixos" and got.isdecimal() else -1) != stop:
     print(f"the stop signal is {got!r}, not signal {stop}")
 for key in ("Volumes", "ExposedPorts"):
     if config.get(key):
@@ -239,6 +239,18 @@ PYTHON
     while IFS= read -r problem; do
         [[ -n ${problem} ]] && fail "${problem}"
     done <<< "${problems}"
+    if [[ ${family} == nixos ]]; then
+        container=$(podman create "${image}") || { fail "could not open the NixOS root"; continue; }
+        if ! podman export "${container}" | tar -tvf - | awk '
+            /(^|[[:space:]])(\.\/)?sbin\/init -> \/nix\/store\// { init=1 }
+            /\/bin\/ghostd( -> |$)/ { ghostd=1 }
+            END { exit !(init && ghostd) }
+        '; then
+            fail "the NixOS init or packaged ghostd is missing"
+        fi
+        podman rm "${container}" >/dev/null
+        continue
+    fi
     if ! needed=$(needed_level "${image}"); then
         fail "the C library and the init could not be read"
     elif [[ ${needed} != "${level}" ]]; then

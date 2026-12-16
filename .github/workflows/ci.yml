@@ -4,8 +4,8 @@
 # the tested images to GHCR, as ghcr.io/ghostrack-io/<name>:<version> and
 # :<version>-<YYYYMMDD>-<n>, and attaches images.json (the references by
 # the digests pushed) to a release images-<YYYYMMDD>-<n>, the same n. The
-# stock images' boot test (tests/boot.sh) needs KVM and a kernel-linux
-# build, and does not run here.
+# refresh runner boots the released images before import. NixOS has a
+# hosted build and floor proof that uses KVM and the signed platform kernel.
 #
 # A failed build does not stop the others' release: images.json is the
 # complete set of stock images, which the platform imports whole, so the
@@ -62,15 +62,22 @@ jobs:
       - name: Test the builder release scripts
         run: |
           python3 -I tests/builders_release.py
+          python3 -I tests/nixos_release.py
           tests/builders-kernel.sh
       - name: List the images
         id: list
         env:
+          NIXOS_RELEASE: ${{ vars.NIXOS_RELEASE }}
           PUBLISH: ${{ github.ref == 'refs/heads/main' && contains(fromJSON('["push", "schedule", "workflow_dispatch"]'), github.event_name) }}
         run: |
           repo=$PWD
           . scripts/lib.sh
           tsv=$(images_tsv)
+          # A check-only ref always exercises NixOS. Main publishes it only
+          # once the VM and backend can handle a mixed release.
+          if [[ $PUBLISH == true && $NIXOS_RELEASE != true ]]; then
+            tsv=$(awk -F '\t' '$1 != "nixos"' <<< "$tsv")
+          fi
           images=$(cut -f1,2 <<< "${tsv}" | tr '\t' ':' | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))')
           echo "images=${images}" >> "$GITHUB_OUTPUT"
           echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
@@ -98,25 +105,44 @@ jobs:
         image: ${{ fromJSON(needs.prepare.outputs.images) }}
     env:
       SELECTED: ${{ matrix.image }}
+      NIXOS_ARTIFACT_DIR: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Prepare the NixOS floor runner
+        if: startsWith(matrix.image, 'nixos:')
+        env:
+          TMPDIR: /mnt/builders
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            podman skopeo qemu-system-x86 qemu-utils e2fsprogs jq zstd ovmf cloud-image-utils
+          builders/runner.sh kvm
+          builders/runner.sh scratch
+          echo "TMPDIR=$TMPDIR" >> "$GITHUB_ENV"
       - name: Build
         run: scripts/build.sh "$SELECTED"
       - name: Structure tests
         run: tests/structure.sh "$SELECTED"
+      - name: Boot the NixOS image through the stock fixture
+        if: startsWith(matrix.image, 'nixos:')
+        run: tests/boot.sh --kernel "$NIXOS_ARTIFACT_DIR/nixos-kernel" "$SELECTED"
       - name: Save the tested image
         id: save
         if: needs.prepare.outputs.publish == 'true'
         run: |
           echo "slug=$(tr ':.' '--' <<< "$SELECTED")" >> "$GITHUB_OUTPUT"
-          podman save --format oci-archive -o image.tar "localhost/ghostrack-images/$SELECTED"
+          if [[ $SELECTED != nixos:* ]]; then
+            podman save --format oci-archive -o image.tar "localhost/ghostrack-images/$SELECTED"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.save.outcome == 'success'
         with:
           name: image-${{ steps.save.outputs.slug }}
-          path: image.tar
+          path: |
+            image.tar
+            nixos-build.json
           retention-days: 1
           if-no-files-found: error
 
@@ -149,6 +175,8 @@ jobs:
         with:
           name: image-${{ steps.slug.outputs.slug }}
       - name: Push to GHCR
+        id: push
+        continue-on-error: ${{ startsWith(matrix.image, 'nixos:') }}
         if: steps.built.outcome == 'success'
         env:
           REGISTRY_USER: ${{ github.actor }}
@@ -171,7 +199,18 @@ jobs:
           repository="ghcr.io/ghostrack-io/${name}"
           dated="${repository}:${tag}"
           moving="${repository}:${version}"
-          skopeo copy --retry-times 3 --digestfile digest oci-archive:image.tar "docker://${dated}"
+          if [[ $name == nixos ]]; then
+            tested=$(skopeo inspect --raw oci-archive:image.tar | sha256sum | cut -d' ' -f1)
+            python3 -I scripts/nixos-proof.py --proof nixos-build.json --digest "sha256:$tested"
+            skopeo copy --retry-times 3 --preserve-digests --digestfile digest oci-archive:image.tar "docker://${dated}"
+            [[ $(cat digest) == "sha256:$tested" ]]
+            for reference in "${dated}" "${repository}@sha256:$tested"; do
+              shown=$(skopeo inspect --no-creds --raw "docker://${reference}" | sha256sum | cut -d' ' -f1)
+              [[ $shown == "$tested" ]]
+            done
+          else
+            skopeo copy --retry-times 3 --digestfile digest oci-archive:image.tar "docker://${dated}"
+          fi
           skopeo copy --retry-times 3 --preserve-digests "docker://${dated}" "docker://${moving}"
           digest=$(cat digest)
           for reference in "${dated}" "${moving}"; do
@@ -186,17 +225,20 @@ jobs:
           import json, sys
           name, version, _family, init, stop, _base, display, memory, level = sys.stdin.read().rstrip("\n").split("\t")
           repository, tag, digest = sys.argv[1:4]
-          json.dump({"name": name, "version": version, "display_name": display,
-                     "reference": f"{repository}@{digest}", "digest": digest, "tag": tag,
-                     "init": init, "stop_signal": int(stop), "ssh_user": "root",
-                     "minimum_memory_bytes": int(memory), "x86_64_level": int(level)}, sys.stdout)
+          entry = {"name": name, "version": version, "display_name": display,
+                   "reference": f"{repository}@{digest}", "digest": digest, "tag": tag,
+                   "init": init, "stop_signal": int(stop), "ssh_user": "root",
+                   "minimum_memory_bytes": int(memory), "x86_64_level": int(level)}
+          if name == "nixos":
+              entry.update(os_family="nixos", minimum_disk_bytes=4 * 1024**3)
+          json.dump(entry, sys.stdout)
           ' "${repository}" "${tag}" "${digest}" > pushed.json
           cat pushed.json
           skopeo logout ghcr.io
       # Its build failed: the latest release's entry, its digest tagged
       # again as this release's, or nothing when no release has the image.
       - name: Carry the latest release's image
-        if: steps.built.outcome != 'success'
+        if: steps.built.outcome != 'success' && !startsWith(matrix.image, 'nixos:')
         env:
           REGISTRY_USER: ${{ github.actor }}
           REGISTRY_TOKEN: ${{ github.token }}
@@ -237,10 +279,13 @@ jobs:
           cat pushed.json
           skopeo logout ghcr.io
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: hashFiles('pushed.json') != ''
+        if: (steps.push.outcome == 'success' || !startsWith(matrix.image, 'nixos:')) && hashFiles('pushed.json') != ''
+        continue-on-error: ${{ startsWith(matrix.image, 'nixos:') }}
         with:
           name: pushed-${{ steps.slug.outputs.slug }}
-          path: pushed.json
+          path: |
+            pushed.json
+            nixos-build.json
           retention-days: 1
           if-no-files-found: error
 
@@ -262,6 +307,9 @@ jobs:
           pattern: pushed-*
           path: pushed
       - name: Write images.json
+        env:
+          DATE: ${{ needs.prepare.outputs.date }}
+          NUMBER: ${{ needs.prepare.outputs.number }}
         run: |
           set -euo pipefail
           repo=$PWD
@@ -279,19 +327,25 @@ jobs:
                   images.append(pushed[(name, version)])
               else:
                   print(f"{name}:{version} is in no release yet and failed: left out")
-          if not any("carried_from" not in image for image in images):
-              sys.exit("no image was built: nothing to release")
+          if not any(image["name"] != "nixos" and "carried_from" not in image for image in images):
+              sys.exit("no ordinary image was built: nothing to release")
           carried = [i["name"] + ":" + i["version"] + " (from " + i["carried_from"] + ")" for i in images if "carried_from" in i]
           json.dump({"images": images}, open("images.json", "w"), indent=2)
           open("carried.txt", "w").write(", ".join(carried))
           '
           cat images.json
+          if [[ -f pushed/pushed-nixos-26-11/nixos-build.json ]]; then
+            python3 -I scripts/nixos-proof.py --proof pushed/pushed-nixos-26-11/nixos-build.json \
+              --images images.json --release "images-${DATE}-${NUMBER}" --output nixos-lock.json || \
+              echo "::warning::The optional NixOS lock proof was omitted"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stock-images
           path: |
             images.json
             carried.txt
+            nixos-lock.json
           retention-days: 1
           if-no-files-found: error
           overwrite: true
@@ -384,21 +438,9 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends \
             podman skopeo qemu-system-x86 qemu-utils e2fsprogs jq zstd
       - name: Let the runner use KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
+        run: builders/runner.sh kvm
       - name: Make the scratch space
-        run: |
-          set -euo pipefail
-          sudo mkdir -p "$TMPDIR"
-          sudo chown "$(id -u):$(id -g)" "$TMPDIR"
-          free=$(df --output=avail -B1 "$TMPDIR" | tail -n 1)
-          if (( free < 40 * 1024 ** 3 )); then
-            echo "$TMPDIR has $(( free / 1024 ** 3 )) GiB free; the bake needs 40 GiB" >&2
-            exit 1
-          fi
+        run: builders/runner.sh scratch
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: builder-inputs
@@ -477,15 +519,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Make the scratch space
-        run: |
-          set -euo pipefail
-          sudo mkdir -p "$TMPDIR"
-          sudo chown "$(id -u):$(id -g)" "$TMPDIR"
-          free=$(df --output=avail -B1 "$TMPDIR" | tail -n 1)
-          if (( free < 40 * 1024 ** 3 )); then
-            echo "$TMPDIR has $(( free / 1024 ** 3 )) GiB free; the bakes need 40 GiB" >&2
-            exit 1
-          fi
+        run: builders/runner.sh scratch
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: native-*
@@ -616,6 +650,10 @@ jobs:
           [[ ${id} =~ ^[0-9]+$ ]] || { echo "no single draft of ${tag}: ${id}" >&2; exit 1; }
           # Published only whole; a failure deletes the draft, so a rerun
           # starts clean.
+          if [[ -f nixos-lock.json ]]; then
+            gh release upload "$tag" nixos-lock.json --repo "$GITHUB_REPOSITORY" || \
+              echo "::warning::The optional NixOS lock asset could not be attached"
+          fi
           if ! { if [[ -f builder-images.json ]]; then
                    gh release upload "$tag" builder-images.json --repo "$GITHUB_REPOSITORY"
                  fi && gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest; }; then

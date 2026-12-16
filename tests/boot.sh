@@ -125,6 +125,7 @@ instance_ssh() {
 inside='
 init=$1
 mirrors=${2:-}
+family=$3
 settled() {
     [ "$(cat /run/openrc/softlevel 2> /dev/null)" = default ] \
         && ! rc-status --all 2> /dev/null | grep -q -E "starting|stopping"
@@ -204,7 +205,14 @@ echo "machine_id $(cat /etc/machine-id 2> /dev/null)"
 if command -v pacman-key > /dev/null; then
     echo "pacman_secret $(gpg --homedir /etc/pacman.d/gnupg --list-secret-keys --with-colons 2> /dev/null | awk -F: "/^fpr/ { print \$10; exit }")"
 fi
-if [ "${mirrors}" = mirrors ]; then
+if [ "${family}" = nixos ]; then
+    if nixos-version | grep -Eq "^26\.11\.[A-Za-z0-9.+-]+" \
+        && test -x /run/current-system/sw/bin/ghostd \
+        && nix --offline store info --store daemon >/dev/null; then
+        echo "nixos ok"
+    fi
+fi
+if [ "${mirrors}" = mirrors ] && [ "${family}" != nixos ]; then
     if command -v apt-get > /dev/null; then
         apt-get -q -q update > /dev/null 2>&1 && echo "mirrors ok" || echo "mirrors fail"
         if simulated=$(apt-get -s -q dist-upgrade 2> /dev/null); then
@@ -275,7 +283,7 @@ boot_instance() {
         show_logs
         return
     fi
-    instance_ssh sh -s "${init}" "${mirrors}" <<< "${inside}" > "${case_dir}/inside.txt" 2>&1 || true
+    instance_ssh sh -s "${init}" "${mirrors}" "${family}" <<< "${inside}" > "${case_dir}/inside.txt" 2>&1 || true
     local login
     login=$(TERM=xterm instance_ssh timeout 10 tty <<< '[ -t 0 ] && exit 0' 2>&1) || fail "${name}: interactive SSH login failed"
     [[ ${login} == *"_____"*"_____"* && ${login} == *$'\e[1;95m'* ]] \
@@ -319,8 +327,12 @@ check_instance() {
             [[ $(value needs_net) == started ]] || fail "${name}: a service that needs net does not start"
             ;;
     esac
-    [[ $(value cron_daemon) == active ]] || fail "${name}: cron is $(value cron_daemon)"
-    [[ $(value crontab) == ok ]] || fail "${name}: crontab does not work"
+    if [[ ${family} == nixos ]]; then
+        [[ $(value nixos) == ok ]] || fail "${name}: NixOS version, daemon or packaged ghostd failed"
+    else
+        [[ $(value cron_daemon) == active ]] || fail "${name}: cron is $(value cron_daemon)"
+        [[ $(value crontab) == ok ]] || fail "${name}: crontab does not work"
+    fi
     [[ $(value trim_schedule) == ok ]] || fail "${name}: the trim schedule is not enabled and active"
     [[ $(value hostname) == "${hostname}" ]] || fail "${name}: the host name is $(value hostname), not ${hostname}"
     [[ $(value eth0) == 10.115.0.15/24 ]] || fail "${name}: eth0 has $(value eth0)"
@@ -333,7 +345,7 @@ check_instance() {
     if [[ ${init} == systemd && ! $(value machine_id) =~ ^[0-9a-f]{32}$ ]]; then
         fail "${name}: the machine ID is '$(value machine_id)'"
     fi
-    if [[ ${mirrors} == mirrors ]]; then
+    if [[ ${mirrors} == mirrors && ${family} != nixos ]]; then
         [[ $(value mirrors) == ok ]] || fail "${name}: the package mirrors are not reached"
         case $(value pending_updates) in
             '') fail "${name}: the pending package updates are not counted" ;;
@@ -378,7 +390,9 @@ while IFS=$'\t' read -r -u 3 name version family init stop_signal _base display_
     echo "boot.sh: ${image} (${display_name})"
     podman image exists "${image}" || { fail "${image} is not built"; continue; }
     slug=${name}-${version//./-}
-    make_disk "${work}/${slug}.img" "${disk_size}" "${image}"
+    stock_disk_size=$disk_size
+    [[ ${family} != nixos ]] || stock_disk_size=4G
+    make_disk "${work}/${slug}.img" "${stock_disk_size}" "${image}"
     cp --sparse=always "${work}/${slug}.img" "${work}/${slug}-a.img"
     mv "${work}/${slug}.img" "${work}/${slug}-b.img"
     if [[ ${family} == arch ]]; then
