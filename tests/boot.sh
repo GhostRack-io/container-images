@@ -283,7 +283,7 @@ boot_instance() {
         show_logs
         return
     fi
-    instance_ssh sh -s "${init}" "${mirrors}" "${family}" <<< "${inside}" > "${case_dir}/inside.txt" 2>&1 || true
+    instance_ssh sh -s "${init}" "${mirrors:-no-mirrors}" "${family}" <<< "${inside}" > "${case_dir}/inside.txt" 2>&1 || true
     local login
     login=$(TERM=xterm instance_ssh timeout 10 tty <<< '[ -t 0 ] && exit 0' 2>&1) || fail "${name}: interactive SSH login failed"
     [[ ${login} == *"_____"*"_____"* && ${login} == *$'\e[1;95m'* ]] \
