@@ -158,17 +158,22 @@ pushes the tested images to `ghcr.io/ghostrack-io/<name>:<version>` and
 `:<version>-<YYYYMMDD>-<n>`, and writes `images.json` as a workflow
 artifact and as the asset of a release `images-<YYYYMMDD>-<n>`, with the
 same `n`: one more than the day's highest release. The release waits for
-the [builder images](#builder-images), is created as a draft, and is
-published once `builder-images.json` is attached (when there is one). A
-dated tag that a
-release names is never pushed again (a run that fails before its release
-leaves dated tags that no release names, and the next run reuses them). A
-build that fails does not hold back the others: the platform imports a
-release as its complete set of stock images, so the release carries that
-image from the latest release, its digest tagged with this release's dated
-tag, and says so in its notes (`carried_from` in its entry); an image that no
-release has yet is left out. The boot test does not run in CI: it needs KVM
-and a kernel-linux build.
+the [builder images](#builder-images) and is created as a draft so it can
+attach `builder-images.json` and `nixos-lock.json` when available. Dated tags
+named by a published release are immutable. Tags created before a failed
+release can be reused in the next run.
+
+A failed ordinary build carries its image forward from the latest release,
+using the same digest and the new dated tag. Its entry records
+`carried_from`. An ordinary image with no prior release is left out.
+The stock refresh runner boots released images before admission.
+
+The hosted NixOS leg builds the public flake and runs the KVM floor proof
+and the stock boot fixture with the signed platform kernel. On `main`,
+`NIXOS_RELEASE=true` includes this leg in the release. A fresh passing
+build and push supply the NixOS digest and its matching lock proof. If the
+leg or proof fails, the refresh runner keeps the NixOS digest already in
+stock.
 
 Each entry of `images.json` has the image's `name`, `version`,
 `display_name`, `reference`, `digest`, `tag` (the dated tag, such as
