@@ -25,8 +25,8 @@ version 3, `init_system`). They are published on GHCR as
 | AlmaLinux 9 | `almalinux:9` | systemd | 37 (`SIGRTMIN+3`) | 512 MiB | 2 |
 | Arch Linux | `archlinux:rolling` | systemd | 37 (`SIGRTMIN+3`) | 256 MiB | 1 |
 
-Stock images schedule filesystem trim daily with a delay of up to 100
-minutes. Systemd images use the standard `fstrim.timer` and catch up after
+Stock images schedule filesystem trim daily with a randomized delay of up to
+100 minutes. Systemd images use the standard `fstrim.timer` and catch up after
 downtime. Alpine uses its root crontab to trim `/`. GhostRack starts eligible
 systemd guests with `container=` so systemd runs the timer. Reclaiming space
 on the host requires a root that passes discard through. An existing root
