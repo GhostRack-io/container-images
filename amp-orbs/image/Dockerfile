@@ -48,7 +48,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssh-server 
     && rm -r /var/lib/wtmpdb \
     && ln -s /dev/null /var/lib/wtmpdb \
     && /bin/sh /usr/local/share/ghostrack-amp/debian-sources
-COPY image/sshd-ghostrack-amp.conf /etc/ssh/sshd_config.d/ghostrack-amp.conf
+COPY --chmod=0644 image/sshd-ghostrack-amp.conf /etc/ssh/sshd_config.d/ghostrack-amp.conf
 USER 0:0
 WORKDIR /root
 ENTRYPOINT ["/usr/local/sbin/ghostrack-amp-start", "coordinator"]

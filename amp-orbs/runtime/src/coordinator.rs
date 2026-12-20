@@ -413,11 +413,13 @@ pub async fn start(shutdown: impl Future<Output = ()>) -> Result<(), &'static st
     let (stop, stopping) = watch::channel(false);
     let login = Login::system();
     let sshd = async {
-        if login.wanted() {
-            login.supervise(stopped(stopping.clone())).await
-        } else {
-            Ok(())
+        if !login.wanted() {
+            return Ok(());
         }
+        let result = login.supervise(stopped(stopping.clone())).await;
+        // An sshd that cannot be stopped ends the runtime, not its supervision.
+        stop.send_replace(true);
+        result
     };
     let work = async {
         let result = async {
