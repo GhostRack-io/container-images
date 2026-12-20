@@ -1,15 +1,18 @@
 use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
+    os::unix::fs::{DirBuilderExt as _, PermissionsExt as _},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use reqwest::StatusCode;
 use tokio::{
-    sync::Notify,
+    signal::unix::{SignalKind, signal},
+    sync::{Notify, watch},
     task::JoinSet,
-    time::{Instant, interval, sleep},
+    time::{Instant, interval, sleep, timeout},
 };
 use uuid::Uuid;
 
@@ -22,6 +25,11 @@ use crate::{
     },
 };
 
+const INSTALLER: &str = "/usr/local/sbin/ghostrack-amp-install";
+const SSHD: &str = "/usr/sbin/sshd";
+const AUTHORIZED_KEYS: &str = "/root/.ssh/authorized_keys";
+const HOST_KEY: &str = "/etc/ssh/ssh_host_ed25519_key";
+const PRIVSEP: &str = "/run/sshd";
 const FAILED: Option<&str> = Some("Amp provider exited");
 const SPAWN_FAILED: Option<&str> = Some("could not start the Amp provider");
 
@@ -396,7 +404,179 @@ fn validate(answer: &mut Connections) -> bool {
         .all(|connection| tokens.insert(connection.amp_token.as_str()))
 }
 
-pub async fn run(core: Arc<Core>, shutdown: impl Future<Output = ()>) -> Result<(), &'static str> {
+/// Runs the coordinator: an operator's sshd when the platform wrote keys
+/// and a host key, the Amp CLI install until it succeeds, then the
+/// providers. sshd runs from the start, so a login works while the install
+/// or the core fails. The caller made this process a child subreaper.
+pub async fn start(shutdown: impl Future<Output = ()>) -> Result<(), &'static str> {
+    let mut adopted = signal(SignalKind::child()).map_err(|_| "could not handle SIGCHLD")?;
+    let (stop, stopping) = watch::channel(false);
+    let login = Login::system();
+    let sshd = async {
+        if login.wanted() {
+            login.supervise(stopped(stopping.clone())).await
+        } else {
+            Ok(())
+        }
+    };
+    let work = async {
+        let result = async {
+            if !Installer::system().run(stopped(stopping.clone())).await? {
+                return Ok(());
+            }
+            let core = Arc::new(Core::new()?);
+            run(core, stopped(stopping.clone())).await
+        }
+        .await;
+        stop.send_replace(true);
+        result
+    };
+    let both = async {
+        let (sshd, work) = tokio::join!(sshd, work);
+        work.and(sshd)
+    };
+    tokio::pin!(both, shutdown);
+    let mut signalled = false;
+    loop {
+        tokio::select! {
+            result = &mut both => return result,
+            () = &mut shutdown, if !signalled => {
+                signalled = true;
+                stop.send_replace(true);
+            }
+            Some(()) = adopted.recv() => {
+                if child::reap_orphans().is_err() {
+                    eprintln!("could not reap orphaned processes");
+                }
+            }
+        }
+    }
+}
+
+async fn stopped(mut stopping: watch::Receiver<bool>) {
+    let _ = stopping.wait_for(|stop| *stop).await;
+}
+
+/// The operator's sshd. The platform writes root's authorized keys and the
+/// host key at creation, or neither.
+struct Login {
+    program: PathBuf,
+    authorized_keys: PathBuf,
+    host_key: PathBuf,
+    privsep: PathBuf,
+}
+
+impl Login {
+    fn system() -> Self {
+        Self {
+            program: SSHD.into(),
+            authorized_keys: AUTHORIZED_KEYS.into(),
+            host_key: HOST_KEY.into(),
+            privsep: PRIVSEP.into(),
+        }
+    }
+
+    fn wanted(&self) -> bool {
+        if !std::fs::metadata(&self.authorized_keys)
+            .is_ok_and(|keys| keys.is_file() && keys.len() > 0)
+        {
+            return false;
+        }
+        if !self.host_key.exists() {
+            eprintln!("SSH keys without a host key, sshd not started");
+            return false;
+        }
+        true
+    }
+
+    fn spawn(&self) -> std::io::Result<Group> {
+        match std::fs::DirBuilder::new().mode(0o755).create(&self.privsep) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+            _ => std::fs::set_permissions(&self.privsep, std::fs::Permissions::from_mode(0o755))?,
+        }
+        child::sshd(&self.program)
+    }
+
+    /// Keeps sshd running until `stop`, restarting it after an exit.
+    async fn supervise(&self, stop: impl Future<Output = ()>) -> Result<(), &'static str> {
+        tokio::pin!(stop);
+        let mut backoff = Backoff::default();
+        loop {
+            let started = Instant::now();
+            if let Ok(mut group) = self.spawn() {
+                let exited = tokio::select! {
+                    () = &mut stop => false,
+                    _ = group.wait() => true,
+                };
+                group.stop().await.map_err(|_| "could not stop sshd")?;
+                if !exited {
+                    return Ok(());
+                }
+                if child::age(started) >= Duration::from_mins(1) {
+                    backoff = Backoff::default();
+                }
+                eprintln!("sshd exited");
+            } else {
+                eprintln!("could not start sshd");
+            }
+            tokio::select! {
+                () = &mut stop => return Ok(()),
+                () = sleep(backoff.take()) => {}
+            }
+        }
+    }
+}
+
+/// Installs the pinned Amp CLI, retrying until it succeeds.
+struct Installer {
+    program: PathBuf,
+    deadline: Duration,
+    backoff: Backoff,
+}
+
+impl Installer {
+    fn system() -> Self {
+        Self {
+            program: INSTALLER.into(),
+            deadline: Duration::from_secs(85),
+            backoff: Backoff::new(Duration::from_secs(5), Duration::from_mins(5)),
+        }
+    }
+
+    /// Whether the CLI is installed; false when stopped first.
+    async fn run(mut self, stop: impl Future<Output = ()>) -> Result<bool, &'static str> {
+        tokio::pin!(stop);
+        loop {
+            if let Ok(mut group) = child::installer(&self.program) {
+                let outcome = tokio::select! {
+                    () = &mut stop => None,
+                    result = timeout(self.deadline, group.wait()) => Some(result),
+                };
+                // Ends a timed-out installer, as `timeout --kill-after=2s`.
+                group
+                    .stop()
+                    .await
+                    .map_err(|_| "could not stop the Amp CLI installer")?;
+                match outcome {
+                    None => return Ok(false),
+                    Some(Ok(Ok(status))) if status.success() => return Ok(true),
+                    Some(_) => {}
+                }
+            }
+            let delay = self.backoff.take();
+            eprintln!(
+                "Amp CLI installation failed, retrying in {} s",
+                delay.as_secs()
+            );
+            tokio::select! {
+                () = &mut stop => return Ok(false),
+                () = sleep(delay) => {}
+            }
+        }
+    }
+}
+
+async fn run(core: Arc<Core>, shutdown: impl Future<Output = ()>) -> Result<(), &'static str> {
     let socket = Socket::new().map_err(|_| "could not open the private dispatch socket")?;
     let keys = Arc::new(Keys::default());
     let reports = Arc::new(Reports::default());
@@ -425,7 +605,153 @@ pub async fn run(core: Arc<Core>, shutdown: impl Future<Output = ()>) -> Result<
 mod tests {
     use super::*;
     use crate::core::tests::Directory;
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
     use serde_json::json;
+    use std::os::unix::fs::MetadataExt as _;
+    use tokio::time::timeout;
+
+    fn script(path: &std::path::Path, body: &str) {
+        std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn lines(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn login(directory: &Directory) -> Login {
+        Login {
+            program: directory.0.join("sshd"),
+            authorized_keys: directory.0.join("authorized_keys"),
+            host_key: directory.0.join("host_key"),
+            privsep: directory.0.join("privsep"),
+        }
+    }
+
+    #[test]
+    fn sshd_needs_authorized_keys_and_a_host_key() {
+        let directory = Directory::new();
+        let login = login(&directory);
+        assert!(!login.wanted());
+        std::fs::write(&login.host_key, "fixture").unwrap();
+        std::fs::write(&login.authorized_keys, "").unwrap();
+        assert!(!login.wanted());
+        std::fs::remove_file(&login.authorized_keys).unwrap();
+        std::fs::create_dir(&login.authorized_keys).unwrap();
+        assert!(!login.wanted());
+        std::fs::remove_dir(&login.authorized_keys).unwrap();
+        std::fs::write(&login.authorized_keys, "ssh-ed25519 fixture\n").unwrap();
+        assert!(login.wanted());
+        std::fs::remove_file(&login.host_key).unwrap();
+        assert!(!login.wanted());
+    }
+
+    #[tokio::test]
+    async fn sshd_is_restarted_after_an_exit_and_stopped_at_shutdown() {
+        let directory = Directory::new();
+        let login = login(&directory);
+        let starts = directory.0.join("sshd.starts");
+        script(
+            &login.program,
+            "echo \"$$ $*\" >> \"$0.starts\"\n\
+             test \"$(/usr/bin/wc -l < \"$0.starts\")\" -ge 2 && exec /bin/sleep 30\n\
+             exit 1\n",
+        );
+        let stop = Notify::new();
+        let supervisor = login.supervise(stop.notified());
+        tokio::pin!(supervisor);
+        timeout(Duration::from_secs(5), async {
+            while lines(&starts).len() < 2 {
+                tokio::select! {
+                    result = &mut supervisor => panic!("sshd supervision ended: {result:?}"),
+                    () = sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let started = lines(&starts);
+        let running: i32 = started[1]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(started.iter().all(|line| line.ends_with(" -D -e")));
+        assert_eq!(
+            std::fs::metadata(&login.privsep).unwrap().mode() & 0o7777,
+            0o755
+        );
+        stop.notify_one();
+        timeout(Duration::from_secs(5), supervisor)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kill(Pid::from_raw(running), None), Err(Errno::ESRCH));
+        assert_eq!(lines(&starts).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failing_or_hanging_install_is_retried_until_it_succeeds() {
+        let directory = Directory::new();
+        let program = directory.0.join("install");
+        let runs = directory.0.join("install.runs");
+        script(
+            &program,
+            "echo \"$*\" >> \"$0.runs\"\n\
+             count=$(/usr/bin/wc -l < \"$0.runs\")\n\
+             test \"$count\" = 1 && exec /bin/sleep 30\n\
+             test \"$count\" -ge 3\n",
+        );
+        let installer = Installer {
+            program,
+            deadline: Duration::from_millis(300),
+            backoff: Backoff::new(Duration::from_millis(10), Duration::from_millis(40)),
+        };
+        let outcome = timeout(
+            Duration::from_secs(5),
+            installer.run(std::future::pending()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Ok(true));
+        assert_eq!(lines(&runs), ["coordinator"; 3]);
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_a_running_install() {
+        let directory = Directory::new();
+        let program = directory.0.join("install");
+        script(&program, "echo $$ > \"$0.pid\"\nexec /bin/sleep 30\n");
+        let installer = Installer {
+            program,
+            deadline: Duration::from_mins(1),
+            backoff: Backoff::default(),
+        };
+        let pid = directory.0.join("install.pid");
+        let stop = async {
+            while lines(&pid).is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let outcome = timeout(Duration::from_secs(5), installer.run(stop))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Ok(false));
+        let pid: i32 = lines(&pid)[0].parse().unwrap();
+        assert_eq!(kill(Pid::from_raw(pid), None), Err(Errno::ESRCH));
+    }
+
+    #[test]
+    fn install_retries_wait_at_most_five_minutes() {
+        let mut backoff = Installer::system().backoff;
+        let waits: Vec<_> = (0..8).map(|_| backoff.take().as_secs()).collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);
+    }
 
     #[tokio::test]
     async fn a_fresh_supervisor_acknowledges_a_release_it_never_started() {

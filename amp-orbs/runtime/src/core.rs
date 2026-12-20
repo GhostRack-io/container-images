@@ -62,18 +62,26 @@ impl Failure {
     }
 }
 
-pub struct Backoff(Duration);
+pub struct Backoff {
+    next: Duration,
+    limit: Duration,
+}
 
 impl Default for Backoff {
     fn default() -> Self {
-        Self(Duration::from_millis(250))
+        Self::new(Duration::from_millis(250), Duration::from_secs(15))
     }
 }
 
 impl Backoff {
+    /// Waits `first`, then doubles each time up to `limit`.
+    pub fn new(first: Duration, limit: Duration) -> Self {
+        Self { next: first, limit }
+    }
+
     pub fn take(&mut self) -> Duration {
-        let wait = self.0;
-        self.0 = (wait * 2).min(Duration::from_secs(15));
+        let wait = self.next;
+        self.next = (wait * 2).min(self.limit);
         wait
     }
 }

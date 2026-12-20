@@ -52,10 +52,9 @@ async fn run() -> Result<(), &'static str> {
             _ = interrupt.recv() => (),
         }
     };
-    let core = Arc::new(core::Core::new()?);
-    if mode == Some("orb") {
-        orb::run(&core, shutdown).await
-    } else {
-        coordinator::run(core, shutdown).await
+    if mode == Some("coordinator") {
+        return coordinator::start(shutdown).await;
     }
+    let core = Arc::new(core::Core::new()?);
+    orb::run(&core, shutdown).await
 }

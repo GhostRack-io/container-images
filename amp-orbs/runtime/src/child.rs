@@ -4,9 +4,9 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, lchown},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -18,7 +18,7 @@ use nix::{
         signal::{Signal, killpg},
         wait::{WaitPidFlag, WaitStatus, waitpid},
     },
-    unistd::{Gid, Pid, Uid, chown},
+    unistd::{Gid, Pid, Uid, chown, getpid},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -33,9 +33,21 @@ const PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 const ORB_HOME: &str = "/home/user";
 const ORB_UID: u32 = 1000;
 
+/// Process IDs of the children spawned here, until Tokio has reaped them.
+/// The orphan reaper never waits for one of these.
+static SPAWNED: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+
+fn spawned() -> std::sync::MutexGuard<'static, BTreeSet<i32>> {
+    SPAWNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Where an Amp process's standard output and error go.
 pub enum Output {
     Discard,
+    /// The runtime's own standard output and error, the console.
+    Inherit,
     /// Read for the provider's state lines.
     Watch,
     /// Appended to this file.
@@ -57,16 +69,21 @@ impl Group {
             .stdin(Stdio::null());
         match output {
             Output::Discard => command.stdout(Stdio::null()).stderr(Stdio::null()),
+            Output::Inherit => command.stdout(Stdio::inherit()).stderr(Stdio::inherit()),
             Output::Watch => command.stdout(Stdio::piped()).stderr(Stdio::piped()),
             Output::File(file) => command
                 .stdout(Stdio::from(file.try_clone()?))
                 .stderr(Stdio::from(file)),
         };
+        // Registered before the orphan reaper can see the new child.
+        let mut spawned = spawned();
         let mut child = command.spawn()?;
         let pid = child
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .ok_or_else(|| io::Error::other("invalid Amp process ID"))?;
+        spawned.insert(pid);
+        drop(spawned);
         let ready = Arc::new(AtomicBool::new(false));
         if let Some(stdout) = child.stdout.take() {
             tokio::spawn(watch_output(stdout, ready.clone()));
@@ -92,7 +109,24 @@ impl Group {
     }
 
     pub fn exited(&mut self) -> io::Result<bool> {
-        Ok(self.child.try_wait()?.is_some())
+        let exited = self.child.try_wait()?.is_some();
+        if exited {
+            self.reaped();
+        }
+        Ok(exited)
+    }
+
+    /// Waits for the leader to exit. Members of its group may remain:
+    /// `stop` ends them.
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait().await?;
+        self.reaped();
+        Ok(status)
+    }
+
+    /// Tokio has reaped the leader, so its PID may be reused.
+    fn reaped(&self) {
+        spawned().remove(&self.pgid.as_raw());
     }
 
     fn signal(&self, signal: Signal) -> io::Result<()> {
@@ -103,7 +137,7 @@ impl Group {
     }
 
     async fn empty(&mut self) -> io::Result<()> {
-        self.child.wait().await?;
+        self.wait().await?;
         loop {
             // After the leader exits, reap group members reparented to our
             // init process. Do not reap the direct child behind Tokio.
@@ -137,13 +171,73 @@ impl Group {
 
 impl Drop for Group {
     fn drop(&mut self) {
+        // A leader Tokio has not reaped stays registered: Tokio reaps it in
+        // the background.
         if self.armed {
             let _ = self.signal(Signal::SIGKILL);
         }
     }
 }
 
-fn command(program: &str, home: impl AsRef<Path>) -> Command {
+/// Reaps the exited children this process adopted as a child subreaper,
+/// such as the sessions of an sshd that exited and anything a login left
+/// running. It never waits for a child spawned here, which Tokio reaps.
+pub fn reap_orphans() -> io::Result<()> {
+    let spawned = spawned();
+    for pid in children()? {
+        if !spawned.contains(&pid) {
+            // Only reaps this one PID, and only once it has exited.
+            let _ = waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG));
+        }
+    }
+    Ok(())
+}
+
+/// This process's children: an adopted orphan may be listed under any of
+/// its threads.
+fn children() -> io::Result<Vec<i32>> {
+    let mut children = Vec::new();
+    for task in std::fs::read_dir("/proc/self/task")? {
+        let path = task?.path().join("children");
+        match std::fs::read_to_string(path) {
+            Ok(list) => children.extend(
+                list.split_whitespace()
+                    .filter_map(|pid| pid.parse::<i32>().ok()),
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return scan_children(),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(children)
+}
+
+/// The same from every process's parent, for a kernel without
+/// `/proc/<pid>/task/<tid>/children`.
+fn scan_children() -> io::Result<Vec<i32>> {
+    let this = getpid().as_raw();
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let Ok(pid) = entry?.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        // The command name may contain spaces and parentheses.
+        let parent = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|ppid| ppid.parse::<i32>().ok());
+        if parent == Some(this) {
+            children.push(pid);
+        }
+    }
+    Ok(children)
+}
+
+fn command(program: impl AsRef<std::ffi::OsStr>, home: impl AsRef<Path>) -> Command {
     let home = home.as_ref();
     let mut command = Command::new(program);
     command
@@ -341,6 +435,22 @@ pub fn provider(
     Group::spawn(command, Output::Watch)
 }
 
+/// `sshd -D -e` in its own group, with nothing of the runtime's
+/// environment. Its output is discarded: scanners' connections would
+/// otherwise each leave lines in the console log.
+pub fn sshd(program: &Path) -> io::Result<Group> {
+    let mut command = Command::new(program);
+    command.env_clear().current_dir("/").args(["-D", "-e"]);
+    Group::spawn(command, Output::Discard)
+}
+
+/// The Amp CLI installer, with its output on the console.
+pub fn installer(program: &Path) -> io::Result<Group> {
+    let mut command = command(program, "/");
+    command.env("HOME", "/root").arg("coordinator");
+    Group::spawn(command, Output::Inherit)
+}
+
 pub fn age(since: Instant) -> Duration {
     Instant::now().saturating_duration_since(since)
 }
@@ -418,6 +528,64 @@ mod tests {
         group.stop().await.unwrap();
         assert!(before.elapsed() >= Duration::from_secs(2));
         assert_eq!(killpg(pgid, None), Err(Errno::ESRCH));
+    }
+
+    fn zombie(pid: i32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+        })
+    }
+
+    async fn until_zombie(pid: i32) {
+        timeout(Duration::from_secs(3), async {
+            while !zombie(pid) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_orphan_reaper_takes_adopted_children_and_leaves_spawned_ones() {
+        nix::sys::prctl::set_child_subreaper(true).unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("ghostrack-amp-reaper-{}", Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let record = directory.join("orphan");
+        let mut own = command("/bin/sh", "/");
+        own.args(["-c", "exit 3"]);
+        let mut own = Group::spawn(own, Output::Discard).unwrap();
+        // An orphan in its own session, as an sshd session that outlives
+        // its sshd.
+        let mut parent = command("/bin/sh", "/");
+        parent
+            .args([
+                "-c",
+                "/usr/bin/setsid /bin/sh -c 'echo $$ > \"$1.new\"; /bin/mv \"$1.new\" \"$1\"; exec /bin/sleep 0.2' sh \"$1\" &
+                while test ! -e \"$1\"; do /bin/sleep 0.01; done",
+                "sh",
+            ])
+            .arg(&record);
+        let mut parent = Group::spawn(parent, Output::Discard).unwrap();
+        assert!(parent.wait().await.unwrap().success());
+        parent.stop().await.unwrap();
+        let orphan: i32 = std::fs::read_to_string(&record)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        until_zombie(orphan).await;
+        let leader = own.test_pid().as_raw();
+        until_zombie(leader).await;
+        reap_orphans().unwrap();
+        assert!(!Path::new(&format!("/proc/{orphan}")).exists());
+        // Tokio still reaps its own child, with its status.
+        assert!(zombie(leader));
+        assert_eq!(own.wait().await.unwrap().code(), Some(3));
+        own.stop().await.unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[tokio::test]
