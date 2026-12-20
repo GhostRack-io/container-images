@@ -36,7 +36,19 @@ COPY image/debian-sources /usr/local/share/ghostrack-amp/debian-sources
 
 FROM base AS coordinator
 COPY image/ghostrack-amp-dispatch /usr/local/bin/ghostrack-amp-dispatch
-RUN /bin/sh /usr/local/share/ghostrack-amp/debian-sources
+# sshd for an operator's login. The platform writes its Ed25519 host key at
+# creation: the keys Debian's postinst makes here would be shared by every
+# container. No SFTP server (scp -O works) and no per-login records.
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-server systemd-standalone-sysusers \
+    && apt-get clean \
+    && find /var/lib/apt/lists -mindepth 1 -delete \
+    && find /etc/ssh -maxdepth 1 -name 'ssh_host_*' -delete \
+    && rm /usr/lib/openssh/sftp-server \
+    && for record in wtmp btmp lastlog; do ln -sfn /dev/null "/var/log/$record"; done \
+    && rm -r /var/lib/wtmpdb \
+    && ln -s /dev/null /var/lib/wtmpdb \
+    && /bin/sh /usr/local/share/ghostrack-amp/debian-sources
+COPY image/sshd-ghostrack-amp.conf /etc/ssh/sshd_config.d/ghostrack-amp.conf
 USER 0:0
 WORKDIR /root
 ENTRYPOINT ["/usr/local/sbin/ghostrack-amp-start", "coordinator"]

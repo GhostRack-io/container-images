@@ -68,6 +68,19 @@ for role in orb coordinator; do
         test -s /etc/ssl/certs/ca-certificates.crt
         test -f /usr/share/doc/bash/copyright
         grep -q "snapshot.debian.org/package/" /usr/local/share/ghostrack-amp/SOURCES
+        if test "$1" = coordinator; then
+            command -v sshd
+            cut -f 1 /usr/local/share/ghostrack-amp/DEBIAN-PACKAGES | grep -qx openssh-server
+            test "$(stat -c "%u %a" /etc/ssh/sshd_config.d/ghostrack-amp.conf)" = "0 644"
+            # The platform writes the host key: none is built into the image.
+            for key in /etc/ssh/ssh_host_*; do test ! -e "$key"; done
+            test ! -e /usr/lib/openssh/sftp-server
+            for record in /var/log/wtmp /var/log/btmp /var/log/lastlog /var/lib/wtmpdb; do
+                test "$(readlink "$record")" = /dev/null
+            done
+        elif command -v sshd; then
+            exit 1
+        fi
         ldd /usr/local/bin/ghostrack-amp-runtime 2>&1 | grep -q "statically linked"
     ' fixture "$role"
     network=none
@@ -131,7 +144,6 @@ done
 # shellcheck disable=SC2016
 timeout 40s docker run --rm --network none --entrypoint /bin/sh "$coordinator" -ec '
     test "$(id -u)" = 0
-    ! command -v sshd
     setpriv --pdeathsig KILL -- /bin/true
     case "$(GHOSTRACK_DISPATCH_KEY=fake /usr/local/bin/ghostrack-amp-dispatch 2>&1)" in
         "missing dispatch key") ;;
@@ -140,6 +152,7 @@ timeout 40s docker run --rm --network none --entrypoint /bin/sh "$coordinator" -
     mkdir -p /run/ghostrack
     umask 077
     printf "%064d\n" 0 > /run/ghostrack/identity
+    printf "#!/bin/sh\nexit 0\n" > /usr/local/sbin/ghostrack-amp-install
     GHOSTRACK_CORE_ORIGIN=https://127.0.0.1:1 /usr/local/bin/ghostrack-amp-runtime coordinator &
     supervisor=$!
     for tries in 1 2 3 4 5; do
@@ -153,6 +166,134 @@ timeout 40s docker run --rm --network none --entrypoint /bin/sh "$coordinator" -
     wait "$supervisor"
     test ! -S /run/ghostrack-amp/dispatch.sock
 '
+# The operator's sshd: key-only root with the platform's host key, up while
+# the Amp CLI install fails, and nothing recorded per connection.
+timeout 120s docker run --rm -i --network none --entrypoint /bin/bash "$coordinator" -es <<'LOGIN'
+# errexit ignores a command negated with !.
+refute() {
+    if "$@"; then
+        printf 'unexpectedly succeeded: %s\n' "$*" >&2
+        exit 1
+    fi
+}
+sshd_running() {
+    for comm in /proc/[0-9]*/comm; do
+        case "$(cat "$comm" 2>/dev/null)" in sshd*) return 0 ;; esac
+    done
+    return 1
+}
+zombie_of() {
+    for stat in /proc/[0-9]*/stat; do
+        fields=$(cat "$stat" 2>/dev/null) || continue
+        read -r state parent _ <<< "${fields##*) }"
+        if [[ $state == Z && $parent == "$1" ]]; then return 0; fi
+    done
+    return 1
+}
+start() {
+    : > /run/install-runs
+    /usr/local/sbin/ghostrack-amp-start coordinator > /run/runtime.log 2>&1 &
+    runtime=$!
+    for tries in {1..50}; do
+        test ! -s /run/install-runs || break
+        sleep 0.1
+    done
+    test -s /run/install-runs
+}
+stop() {
+    kill -TERM "$runtime"
+    wait "$runtime"
+}
+login() {
+    ssh -n -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 \
+        -o UserKnownHostsFile=/run/known_hosts -o StrictHostKeyChecking=yes "$@"
+}
+# No network, so a stub stands in for the failing installer.
+cat > /usr/local/sbin/ghostrack-amp-install <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> /run/install-runs
+printf '%s\n' 'fixture install failure' >&2
+exit 1
+STUB
+ssh-keygen -q -t ed25519 -N '' -C fixture-host -f /run/host_key
+ssh-keygen -q -t ed25519 -N '' -C fixture-operator -f /run/operator
+ssh-keygen -q -t ed25519 -N '' -C fixture-other -f /run/other
+
+# Without authorized keys, and without a host key, no sshd starts.
+start
+sleep 0.5
+refute sshd_running
+stop
+install -d -m 0700 /root/.ssh
+install -m 0600 /run/operator.pub /root/.ssh/authorized_keys
+start
+sleep 0.5
+refute sshd_running
+grep -qx 'SSH keys without a host key, sshd not started' /run/runtime.log
+stop
+
+install -m 0600 /run/host_key /etc/ssh/ssh_host_ed25519_key
+install -m 0644 /run/host_key.pub /etc/ssh/ssh_host_ed25519_key.pub
+install -d -m 0755 /run/sshd
+sshd -t
+sshd -T > /run/effective
+for setting in 'hostkey /etc/ssh/ssh_host_ed25519_key' 'permitrootlogin without-password' \
+    'authenticationmethods publickey' 'passwordauthentication no' 'kbdinteractiveauthentication no' \
+    'allowusers root' 'disableforwarding yes' 'permittunnel no' 'printlastlog no' \
+    'logingracetime 20' 'maxauthtries 3' 'loglevel ERROR'; do
+    grep -qix "$setting" /run/effective
+done
+test "$(grep -ci '^hostkey ' /run/effective)" = 1
+printf '127.0.0.1 %s\n' "$(cut -d ' ' -f 1,2 /run/host_key.pub)" > /run/known_hosts
+find /var/log /var/lib -printf '%p %y %s %T@\n' | sort > /run/records-before
+
+start
+for tries in {1..50}; do
+    if login -i /run/operator root@127.0.0.1 true 2>/dev/null; then break; fi
+    sleep 0.2
+done
+test "$(login -i /run/operator root@127.0.0.1 id -u)" = 0
+refute login -i /run/other root@127.0.0.1 true 2>/dev/null
+refute login -i /run/operator -o ExitOnForwardFailure=yes -R 0:127.0.0.1:22 root@127.0.0.1 true 2>/dev/null
+status=0
+answer=$(login -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive \
+    root@127.0.0.1 true 2>&1) || status=$?
+test "$status" = 255
+[[ $answer == *'Permission denied (publickey).'* ]]
+# A login's leftover process is adopted and reaped by the runtime.
+leftover=$(login -i /run/operator root@127.0.0.1 'setsid sleep 1.5 < /dev/null > /dev/null 2>&1 & echo $!')
+sleep 0.5
+fields=$(cat "/proc/$leftover/stat")
+read -r _ parent _ <<< "${fields##*) }"
+test "$parent" = "$runtime"
+sleep 1.5
+test ! -e "/proc/$leftover"
+refute zombie_of "$runtime"
+# A crashed sshd is restarted.
+pkill -KILL -x sshd
+sleep 0.5
+for tries in {1..50}; do
+    if login -i /run/operator root@127.0.0.1 true 2>/dev/null; then break; fi
+    sleep 0.2
+done
+login -i /run/operator root@127.0.0.1 true
+# The installer keeps being retried while logins work.
+for tries in {1..100}; do
+    test "$(wc -l < /run/install-runs)" -lt 2 || break
+    sleep 0.1
+done
+test "$(sort -u /run/install-runs)" = coordinator
+test "$(wc -l < /run/install-runs)" -ge 2
+kill -0 "$runtime"
+grep -qx 'Amp CLI installation failed, retrying in 5 s' /run/runtime.log
+grep -qx 'fixture install failure' /run/runtime.log
+find /var/log /var/lib -printf '%p %y %s %T@\n' | sort > /run/records-after
+diff /run/records-before /run/records-after
+refute grep -Eqi 'accepted|failed (publickey|password)|invalid user|preauth|disconnect' /run/runtime.log
+stop
+refute sshd_running
+refute zombie_of 1
+LOGIN
 # Exercise both final images against a disposable TLS core. The isolated
 # containers share loopback and fixture markers, each with its own PID and
 # filesystem namespaces and with no external network.

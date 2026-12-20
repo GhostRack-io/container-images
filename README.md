@@ -295,6 +295,12 @@ settings take.
 An orb keeps the log of `amp orb bootstrap` at
 `/home/user/.cache/amp/logs/bootstrap.log`, begun afresh at each start.
 
+The coordinator runs sshd for an operator's login as root, when the
+platform has written root's authorized keys and the Ed25519 host key at
+creation. It takes keys only and starts before the Amp CLI install, so a
+login works while the install fails. There is no SFTP server: use
+`scp -O`.
+
 For the maintainer: both packages need to grant this repository's
 workflows write access once (their package settings, Manage Actions
 access).

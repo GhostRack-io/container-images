@@ -8,6 +8,7 @@
 !image/ghostrack-amp-start
 !image/ghostrack-amp-dispatch
 !image/debian-sources
+!image/sshd-ghostrack-amp.conf
 !runtime/
 !runtime/Cargo.toml
 !runtime/Cargo.lock
