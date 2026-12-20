@@ -1,0 +1,15 @@
+**
+!.dockerignore
+!image/
+!image/Dockerfile
+!image/amp-pin.env
+!image/ghostrack-amp-orb
+!image/ghostrack-amp-install
+!image/ghostrack-amp-start
+!image/ghostrack-amp-dispatch
+!image/debian-sources
+!runtime/
+!runtime/Cargo.toml
+!runtime/Cargo.lock
+!runtime/src/
+!runtime/src/*.rs

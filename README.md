@@ -275,6 +275,30 @@ For the maintainer:
   its slug's builder image; a new run by hand on `main` bakes it again,
   with a new stock release.
 
+## Amp orb images
+
+[`amp-orbs/`](amp-orbs) builds the two images of the platform's Amp orbs
+app: `ghcr.io/ghostrack-io/ghostrack-amp-orb`, which an orb runs, and
+`ghcr.io/ghostrack-io/ghostrack-amp-coordinator`, which runs the users'
+`amp orb provider` processes. Both run `ghostrack-amp-runtime`
+(`amp-orbs/runtime`), which fetches its work from the platform with the
+instance's identity, and the Amp CLI release pinned in
+`amp-orbs/image/amp-pin.env`, downloaded and checked against its SHA-256.
+
+`amp-orbs/test.sh` builds and checks both images on Linux amd64 with
+Docker. The [Amp orb images workflow](.github/workflows/amp-orbs.yml)
+runs it, and on `main` publishes both images, tagged
+`<commit>-<run>-<attempt>`. Its weekly run builds with Amp's current
+release. The run's summary lists the digest references the platform's
+settings take.
+
+An orb keeps the log of `amp orb bootstrap` at
+`/home/user/.cache/amp/logs/bootstrap.log`, begun afresh at each start.
+
+For the maintainer: both packages need to grant this repository's
+workflows write access once (their package settings, Manage Actions
+access).
+
 ## Licence
 
 The images contain the distributions' own software under its own licences.

@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+out=/usr/local/share/ghostrack-amp
+dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\t${Built-Using}\t${Static-Built-Using}\n' > "$out/DEBIAN-PACKAGES"
+{
+    cat <<'NOTICE'
+Corresponding source of this image's Debian software, including its
+Built-Using and Static-Built-Using entries, is available from Debian's
+snapshot archive at the exact versions below. Copyright and licence
+information is installed under /usr/share/doc. DEBIAN-PACKAGES maps the
+binary packages to their source packages.
+NOTICE
+    LC_ALL=C awk -F '\t' '
+        function row(name,version) {
+            gsub(/:/, "%3A", version)
+            print name " https://snapshot.debian.org/package/" name "/" version "/"
+        }
+        {
+            row($3, $4)
+            count = split($5 ", " $6, built, /, */);
+            for (i = 1; i <= count; i++) {
+                if (built[i] == "") continue
+                split(built[i], fields, " ");
+                version = fields[3]
+                sub(/\)$/, "", version);
+                row(fields[1], version);
+            }
+        }
+    ' "$out/DEBIAN-PACKAGES" | LC_ALL=C sort -u
+} > "$out/SOURCES"

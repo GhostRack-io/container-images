@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in
+    orb|coordinator) mode=$1 ;;
+    *) exit 1 ;;
+esac
+
+timeout --kill-after=2s 85s /usr/local/sbin/ghostrack-amp-install "$mode" &
+installer=$!
+trap 'kill -TERM "$installer" 2>/dev/null || true; exit 143' TERM
+trap 'kill -TERM "$installer" 2>/dev/null || true; exit 130' INT
+if ! wait "$installer"; then
+    printf '%s\n' 'Amp CLI installation failed' >&2
+    exit 1
+fi
+trap - TERM INT
+exec /usr/local/bin/ghostrack-amp-runtime "$mode"

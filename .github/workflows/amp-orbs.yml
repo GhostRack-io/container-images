@@ -1,0 +1,87 @@
+# Builds and tests the Amp orb and coordinator images (amp-orbs/), and on
+# main (a push, the weekly schedule, which rebuilds them with Amp's current
+# release, or a run by hand) publishes them as
+# ghcr.io/ghostrack-io/ghostrack-amp-orb and
+# ghcr.io/ghostrack-io/ghostrack-amp-coordinator. The run's summary lists
+# the digest references pushed.
+name: Amp orb images
+
+on:
+  push:
+    paths:
+      - "amp-orbs/**"
+      - ".github/workflows/amp-orbs.yml"
+  pull_request:
+    paths:
+      - "amp-orbs/**"
+      - ".github/workflows/amp-orbs.yml"
+  schedule:
+    - cron: "29 16 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: amp-orbs-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint the scripts
+        run: shellcheck -x amp-orbs/test.sh amp-orbs/image/debian-sources amp-orbs/image/ghostrack-amp-*
+      - name: Resolve the weekly Amp release
+        if: github.event_name == 'schedule'
+        run: |
+          set -euo pipefail
+          vendor=https://static.ampcode.com/cli
+          get() {
+            curl --silent --show-error --fail --proto '=https' --connect-timeout 10 \
+              --max-time 30 --max-filesize 256 --retry 2 --retry-max-time 60 "$1"
+          }
+          version=$(get "$vendor/cli-version.txt")
+          [[ $version =~ ^0\.0\.[0-9]+-g[0-9a-f]+$ ]]
+          digest=$(get "$vendor/$version/linux-x64-amp.sha256")
+          [[ $digest =~ ^[0-9a-f]{64}$ ]]
+          printf 'AMP_VERSION=%s\nAMP_SHA256=%s\n' "$version" "$digest" >> "$GITHUB_ENV"
+      - name: Build and test both images
+        id: tested
+        run: amp-orbs/test.sh
+      - name: Publish the tested images
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          ORB: ${{ steps.tested.outputs.orb }}
+          COORDINATOR: ${{ steps.tested.outputs.coordinator }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$REGISTRY_USER" --password-stdin
+          unset REGISTRY_TOKEN
+          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker run --rm --network none --entrypoint cat "$ORB" /usr/local/share/ghostrack-amp/AMP >> "$GITHUB_STEP_SUMMARY"
+          for kind in orb coordinator; do
+            if [[ $kind == orb ]]; then local_image=$ORB; else local_image=$COORDINATOR; fi
+            package="ghcr.io/ghostrack-io/ghostrack-amp-$kind"
+            docker tag "$local_image" "$package:$tag"
+            docker push "$package:$tag"
+            digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$package:$tag")
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf "\n- \`%s@%s\`\n" "$package" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          done

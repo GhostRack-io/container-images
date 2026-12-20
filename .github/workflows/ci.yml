@@ -27,8 +27,15 @@
 name: CI
 
 on:
+  # The Amp orb images build and publish on their own (amp-orbs.yml).
   push:
+    paths-ignore:
+      - "amp-orbs/**"
+      - ".github/workflows/amp-orbs.yml"
   pull_request:
+    paths-ignore:
+      - "amp-orbs/**"
+      - ".github/workflows/amp-orbs.yml"
   schedule:
     - cron: "41 4 * * 3"
   workflow_dispatch:

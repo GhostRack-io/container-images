@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+umask 077
+# shellcheck source=amp-orbs/image/amp-pin.env
+. /usr/local/share/ghostrack-amp/amp-pin.env
+
+verify() {
+    printf '%s  %s\n' "$AMP_SHA256" "$1" | sha256sum --strict --status --check
+}
+
+case "${1:-}" in
+    orb|coordinator) ;;
+    *) exit 1 ;;
+esac
+binary=/usr/local/bin/amp
+cache=/usr/local/lib/ghostrack-amp
+install -d -m 0700 "$cache"
+# The app runs one entrypoint. A repeated invocation must still not race
+# the cache or publish an unfinished binary.
+exec 9>"$cache/install.lock"
+flock --exclusive --wait 5 9
+if test -f "$binary" && test ! -L "$binary" && test -x "$binary"; then
+    if test "$1" = orb && test -f "$cache/orb-ready"; then
+        exit 0
+    fi
+    if test "$1" = coordinator && verify "$binary"; then
+        exit 0
+    fi
+fi
+
+pinned="$cache/amp"
+if ! test -f "$pinned" || ! verify "$pinned"; then
+    archive="$cache/download.gz"
+    expanded="$cache/amp.new"
+    trap ': > "$archive"; : > "$expanded"' EXIT
+    url="https://static.ampcode.com/cli/$AMP_VERSION/amp-linux-x64.gz"
+    curl --fail --silent --show-error --noproxy '*' --proto '=https' \
+        --connect-timeout 8 --max-time 70 --retry 1 --retry-max-time 76 \
+        --max-filesize 200000000 "$url" -o "$archive"
+    # An oversized or corrupt artifact cannot fill the rental's filesystem.
+    (ulimit -f 524288; gzip -dc "$archive") > "$expanded"
+    if ! verify "$expanded"; then
+        printf '%s\n' 'Amp CLI checksum verification failed' >&2
+        exit 1
+    fi
+    chmod 0500 "$expanded"
+    mv -f "$expanded" "$pinned"
+fi
+temporary=/usr/local/bin/.ghostrack-amp-new
+install -m 0755 "$pinned" "$temporary"
+mv -fT "$temporary" "$binary"
+if test "$1" = orb; then
+    # An orb may complete an Amp CLI update at the canonical path. Only
+    # mark the first install ready after the verified binary is in place.
+    : > "$cache/orb-ready.new"
+    mv -fT "$cache/orb-ready.new" "$cache/orb-ready"
+fi
