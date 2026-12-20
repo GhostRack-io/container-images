@@ -512,18 +512,21 @@ impl Login {
         loop {
             let started = Instant::now();
             if let Ok(mut group) = self.spawn() {
-                let exited = tokio::select! {
-                    () = &mut stop => false,
-                    _ = group.wait() => true,
+                let status = tokio::select! {
+                    () = &mut stop => None,
+                    status = group.wait() => Some(status),
                 };
                 group.stop().await.map_err(|_| "could not stop sshd")?;
-                if !exited {
+                let Some(status) = status else {
                     return Ok(());
-                }
+                };
                 if child::age(started) >= Duration::from_mins(1) {
                     backoff = Backoff::default();
                 }
-                eprintln!("sshd exited");
+                match status {
+                    Ok(status) => eprintln!("sshd exited with {status}"),
+                    Err(_) => eprintln!("sshd exited"),
+                }
             } else {
                 eprintln!("could not start sshd");
             }

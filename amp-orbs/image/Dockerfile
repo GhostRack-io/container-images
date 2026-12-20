@@ -38,7 +38,9 @@ FROM base AS coordinator
 COPY image/ghostrack-amp-dispatch /usr/local/bin/ghostrack-amp-dispatch
 # sshd for an operator's login. The platform writes its Ed25519 host key at
 # creation: the keys Debian's postinst makes here would be shared by every
-# container. No SFTP server (scp -O works) and no per-login records.
+# container. No SFTP server (scp -O works; the package stays for
+# openssh-server's dependency, only its binary is removed) and no per-login
+# records.
 RUN apt-get update && apt-get install -y --no-install-recommends openssh-server systemd-standalone-sysusers \
     && apt-get clean \
     && find /var/lib/apt/lists -mindepth 1 -delete \
