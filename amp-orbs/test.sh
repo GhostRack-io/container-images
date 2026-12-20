@@ -240,7 +240,7 @@ sshd -T > /run/effective
 for setting in 'hostkey /etc/ssh/ssh_host_ed25519_key' 'permitrootlogin without-password' \
     'authenticationmethods publickey' 'passwordauthentication no' 'kbdinteractiveauthentication no' \
     'allowusers root' 'disableforwarding yes' 'permittunnel no' 'printlastlog no' \
-    'logingracetime 20' 'maxauthtries 3' 'loglevel ERROR'; do
+    'logingracetime 20' 'maxauthtries 6' 'loglevel ERROR'; do
     grep -qix "$setting" /run/effective
 done
 test "$(grep -ci '^hostkey ' /run/effective)" = 1
@@ -290,6 +290,13 @@ grep -qx 'fixture install failure' /run/runtime.log
 find /var/log /var/lib -printf '%p %y %s %T@\n' | sort > /run/records-after
 diff /run/records-before /run/records-after
 refute grep -Eqi 'accepted|failed (publickey|password)|invalid user|preauth|disconnect' /run/runtime.log
+# An agent that offers other keys before the operator's still logs in.
+eval "$(ssh-agent -s)" > /dev/null
+for key in a b c d; do ssh-keygen -q -t ed25519 -N '' -C "fixture-$key" -f "/run/agent-$key"; done
+ssh-add -q /run/agent-a /run/agent-b /run/agent-c /run/agent-d /run/operator
+test "$(ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o UserKnownHostsFile=/run/known_hosts \
+    -o StrictHostKeyChecking=yes root@127.0.0.1 id -u)" = 0
+ssh-agent -k > /dev/null
 # A login still open when the runtime stops ends with it.
 : > /run/held
 login -i /run/operator root@127.0.0.1 'echo $$ > /run/held; exec sleep 30' &
