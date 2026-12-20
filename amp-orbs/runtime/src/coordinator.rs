@@ -407,7 +407,8 @@ fn validate(answer: &mut Connections) -> bool {
 /// Runs the coordinator: an operator's sshd when the platform wrote keys
 /// and a host key, the Amp CLI install until it succeeds, then the
 /// providers. sshd runs from the start, so a login works while the install
-/// or the core fails. The caller made this process a child subreaper.
+/// or the core fails. Nothing a login started outlives the runtime. The
+/// caller made this process a child subreaper.
 pub async fn start(shutdown: impl Future<Output = ()>) -> Result<(), &'static str> {
     let mut adopted = signal(SignalKind::child()).map_err(|_| "could not handle SIGCHLD")?;
     let (stop, stopping) = watch::channel(false);
@@ -439,9 +440,9 @@ pub async fn start(shutdown: impl Future<Output = ()>) -> Result<(), &'static st
     };
     tokio::pin!(both, shutdown);
     let mut signalled = false;
-    loop {
+    let result = loop {
         tokio::select! {
-            result = &mut both => return result,
+            result = &mut both => break result,
             () = &mut shutdown, if !signalled => {
                 signalled = true;
                 stop.send_replace(true);
@@ -452,7 +453,12 @@ pub async fn start(shutdown: impl Future<Output = ()>) -> Result<(), &'static st
                 }
             }
         }
-    }
+    };
+    // sshd has stopped, but each login's session runs on in its own.
+    let orphans = child::stop_orphans()
+        .await
+        .map_err(|_| "could not stop the processes logins left");
+    result.and(orphans)
 }
 
 async fn stopped(mut stopping: watch::Receiver<bool>) {

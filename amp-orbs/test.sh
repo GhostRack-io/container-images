@@ -290,8 +290,20 @@ grep -qx 'fixture install failure' /run/runtime.log
 find /var/log /var/lib -printf '%p %y %s %T@\n' | sort > /run/records-after
 diff /run/records-before /run/records-after
 refute grep -Eqi 'accepted|failed (publickey|password)|invalid user|preauth|disconnect' /run/runtime.log
+# A login still open when the runtime stops ends with it.
+: > /run/held
+login -i /run/operator root@127.0.0.1 'echo $$ > /run/held; exec sleep 30' &
+client=$!
+for tries in {1..50}; do
+    test ! -s /run/held || break
+    sleep 0.1
+done
+held=$(cat /run/held)
+kill -0 "$held"
 stop
+test ! -e "/proc/$held"
 refute sshd_running
+wait "$client" || true
 refute zombie_of 1
 LOGIN
 # Exercise both final images against a disposable TLS core. The isolated

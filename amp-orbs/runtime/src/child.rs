@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{DirBuilder, File, OpenOptions},
     io,
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, lchown},
@@ -15,7 +15,7 @@ use std::{
 use nix::{
     errno::Errno,
     sys::{
-        signal::{Signal, killpg},
+        signal::{Signal, kill, killpg},
         wait::{WaitPidFlag, WaitStatus, waitpid},
     },
     unistd::{Gid, Pid, Uid, chown, getpid},
@@ -23,7 +23,8 @@ use nix::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
-    time::{Instant, sleep, timeout},
+    signal::unix::{SignalKind, signal},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use uuid::Uuid;
 
@@ -193,6 +194,40 @@ pub fn reap_orphans() -> io::Result<()> {
     Ok(())
 }
 
+/// Ends what this process adopted and everything those processes started,
+/// once its own groups have stopped: a login's session and what it runs
+/// outlive sshd, each in a session of its own. SIGTERM first, SIGKILL two
+/// seconds later, and each exit reaped.
+pub async fn stop_orphans() -> io::Result<()> {
+    let mut exits = signal(SignalKind::child())?;
+    for ending in [Signal::SIGTERM, Signal::SIGKILL] {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut signalled = HashSet::new();
+        loop {
+            reap_orphans()?;
+            let running = adopted()?;
+            if running.is_empty() {
+                // An exit hands its children to this process first, so
+                // what remains has exited and is a child of this process.
+                return reap_orphans();
+            }
+            for pid in running {
+                if signalled.insert(pid) {
+                    match kill(Pid::from_raw(pid), ending) {
+                        Ok(()) | Err(Errno::ESRCH) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            // Wakes when a child of this process exits.
+            if !matches!(timeout_at(deadline, exits.recv()).await, Ok(Some(()))) {
+                break;
+            }
+        }
+    }
+    Err(io::Error::other("orphaned processes outlived SIGKILL"))
+}
+
 /// This process's children: an adopted orphan may be listed under any of
 /// its threads.
 fn children() -> io::Result<Vec<i32>> {
@@ -215,26 +250,94 @@ fn children() -> io::Result<Vec<i32>> {
 /// `/proc/<pid>/task/<tid>/children`.
 fn scan_children() -> io::Result<Vec<i32>> {
     let this = getpid().as_raw();
-    let mut children = Vec::new();
+    Ok(processes()?
+        .into_iter()
+        .filter(|process| process.parent == this)
+        .map(|process| process.pid)
+        .collect())
+}
+
+/// The running processes descended from the children this process adopted
+/// rather than spawned.
+fn adopted() -> io::Result<Vec<i32>> {
+    let this = getpid().as_raw();
+    let mut children: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+    let mut running = HashSet::new();
+    for process in processes()? {
+        children
+            .entry(process.parent)
+            .or_default()
+            .push(process.pid);
+        if !process.zombie {
+            running.insert(process.pid);
+        }
+    }
+    let mut found: Vec<i32> = {
+        let spawned = spawned();
+        children
+            .get(&this)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|pid| !spawned.contains(pid))
+            .collect()
+    };
+    // A scan races with exits and forks: visit each PID once.
+    let mut seen: HashSet<i32> = found.iter().copied().collect();
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        for &pid in children.get(&parent).into_iter().flatten() {
+            if seen.insert(pid) {
+                found.push(pid);
+            }
+        }
+        next += 1;
+    }
+    found.retain(|pid| running.contains(pid));
+    Ok(found)
+}
+
+struct Process {
+    pid: i32,
+    parent: i32,
+    zombie: bool,
+}
+
+/// Every process, from its `/proc/<pid>/stat`.
+fn processes() -> io::Result<Vec<Process>> {
+    let mut processes = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let Ok(pid) = entry?.file_name().to_string_lossy().parse::<i32>() else {
             continue;
         };
         let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            // It exited after the directory listed it.
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(Errno::ESRCH as i32) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         };
         // The command name may contain spaces and parentheses.
-        let parent = stat
+        let mut fields = stat
             .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
-            .and_then(|ppid| ppid.parse::<i32>().ok());
-        if parent == Some(this) {
-            children.push(pid);
+            .map(|(_, rest)| rest.split_whitespace())
+            .into_iter()
+            .flatten();
+        let state = fields.next();
+        let parent = fields.next().and_then(|ppid| ppid.parse::<i32>().ok());
+        if let (Some(state), Some(parent)) = (state, parent) {
+            processes.push(Process {
+                pid,
+                parent,
+                zombie: state == "Z",
+            });
         }
     }
-    Ok(children)
+    Ok(processes)
 }
 
 fn command(program: impl AsRef<std::ffi::OsStr>, home: impl AsRef<Path>) -> Command {
@@ -547,8 +650,12 @@ mod tests {
         .unwrap();
     }
 
+    /// The tests that reap or stop what this process adopted, one at a time.
+    static ADOPTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn the_orphan_reaper_takes_adopted_children_and_leaves_spawned_ones() {
+        let _adopting = ADOPTING.lock().await;
         nix::sys::prctl::set_child_subreaper(true).unwrap();
         let directory =
             std::env::temp_dir().join(format!("ghostrack-amp-reaper-{}", Uuid::new_v4()));
@@ -584,6 +691,54 @@ mod tests {
         // Tokio still reaps its own child, with its status.
         assert!(zombie(leader));
         assert_eq!(own.wait().await.unwrap().code(), Some(3));
+        own.stop().await.unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_orphans_ends_their_sessions_and_leaves_spawned_groups() {
+        let _adopting = ADOPTING.lock().await;
+        nix::sys::prctl::set_child_subreaper(true).unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("ghostrack-amp-orphans-{}", Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let record = directory.join("orphan");
+        let mut own = command("/bin/sh", "/");
+        own.args(["-c", "exec /bin/sleep 30"]);
+        let own = Group::spawn(own, Output::Discard).unwrap();
+        // A login's shell left by its sshd: in a session of its own, deaf to
+        // SIGTERM, with a child in another session.
+        let mut parent = command("/bin/sh", "/");
+        parent
+            .args([
+                "-c",
+                "/usr/bin/setsid /bin/sh -c 'trap \"\" TERM; /usr/bin/setsid /bin/sleep 30 & echo \"$$ $!\" > \"$1.new\"; /bin/mv \"$1.new\" \"$1\"; wait' sh \"$1\" &
+                while test ! -e \"$1\"; do /bin/sleep 0.01; done",
+                "sh",
+            ])
+            .arg(&record);
+        let mut parent = Group::spawn(parent, Output::Discard).unwrap();
+        assert!(parent.wait().await.unwrap().success());
+        parent.stop().await.unwrap();
+        let left: Vec<i32> = std::fs::read_to_string(&record)
+            .unwrap()
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        assert_eq!(left.len(), 2);
+        for &pid in &left {
+            assert_eq!(kill(Pid::from_raw(pid), None), Ok(()));
+        }
+        let before = Instant::now();
+        timeout(Duration::from_secs(10), stop_orphans())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(before.elapsed() >= Duration::from_secs(2));
+        for pid in left {
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        }
+        assert_eq!(kill(own.test_pid(), None), Ok(()));
         own.stop().await.unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
     }
