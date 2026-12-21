@@ -109,12 +109,13 @@ impl Group {
         self.ready.load(Ordering::Acquire)
     }
 
-    pub fn exited(&mut self) -> io::Result<bool> {
-        let exited = self.child.try_wait()?.is_some();
-        if exited {
+    /// The leader's exit status once it has exited.
+    pub fn exited(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
             self.reaped();
         }
-        Ok(exited)
+        Ok(status)
     }
 
     /// Waits for the leader to exit. Members of its group may remain:
@@ -382,7 +383,8 @@ pub fn orb(token: &str, amp_url: Option<&str>) -> io::Result<Group> {
 }
 
 /// Opens `~/.cache/amp/logs/bootstrap.log` afresh for the orb's user, next
-/// to Amp's own logs. Directories it creates belong to that user.
+/// to Amp's own logs, and keeps the previous start's as `bootstrap.log.1`.
+/// Directories it creates belong to that user.
 fn orb_log(home: &Path, uid: u32) -> io::Result<(PathBuf, File)> {
     let mut directory = home.to_path_buf();
     for part in [".cache", "amp", "logs"] {
@@ -394,6 +396,13 @@ fn orb_log(home: &Path, uid: u32) -> io::Result<(PathBuf, File)> {
         }
     }
     let path = directory.join("bootstrap.log");
+    // The previous start's log stays beside the new one: it says why that
+    // bootstrap stopped. Two starts' logs at most.
+    if let Err(error) = std::fs::rename(&path, directory.join("bootstrap.log.1"))
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("could not keep the previous Amp bootstrap log: {error}");
+    }
     let file = OpenOptions::new()
         .append(true)
         .create(true)
@@ -744,27 +753,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_orb_log_starts_afresh_and_keeps_the_childs_output() {
+    async fn the_orb_log_starts_afresh_keeps_the_last_one_and_the_childs_output() {
         let home = std::env::temp_dir().join(format!("ghostrack-amp-orb-log-{}", Uuid::new_v4()));
         std::fs::create_dir(&home).unwrap();
         let uid = Uid::current().as_raw();
         let (path, file) = orb_log(&home, uid).unwrap();
         assert_eq!(path, home.join(".cache/amp/logs/bootstrap.log"));
         drop(file);
-        std::fs::write(&path, "an earlier start\n").unwrap();
+        std::fs::write(&path, "an older start\n").unwrap();
+        drop(orb_log(&home, uid).unwrap());
+        std::fs::write(&path, "the last start\n").unwrap();
         let (path, file) = orb_log(&home, uid).unwrap();
         let mut command = command("/bin/sh", &home);
-        command.args(["-c", "echo out; echo err >&2"]);
+        command.args(["-c", "echo out; echo err >&2; exit 3"]);
         let mut group = Group::spawn(command, Output::File(file)).unwrap();
-        timeout(Duration::from_secs(2), async {
-            while !group.exited().unwrap() {
+        let status = timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(status) = group.exited().unwrap() {
+                    break status;
+                }
                 sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
+        assert_eq!(status.code(), Some(3));
         group.stop().await.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "out\nerr\n");
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("log.1")).unwrap(),
+            "the last start\n"
+        );
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            2
+        );
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(
             std::fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,

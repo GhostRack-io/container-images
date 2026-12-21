@@ -191,7 +191,11 @@ impl Supervisor {
             let Some(RunningProvider { group, started, .. }) = &mut provider.child else {
                 continue;
             };
-            if group.exited().map_err(|_| "could not check Amp provider")? {
+            if group
+                .exited()
+                .map_err(|_| "could not check Amp provider")?
+                .is_some()
+            {
                 if child::age(*started) >= Duration::from_mins(1) {
                     provider.backoff = Backoff::default();
                 }

@@ -40,9 +40,9 @@ async fn supervise(
                 () = &mut shutdown => break 'running,
                 result = &mut poll => break result,
                 _ = health.tick(), if group.is_some() => {
-                    if group.as_mut().expect("group present").exited().map_err(|_| "could not check Amp bootstrap")? {
+                    if let Some(status) = group.as_mut().expect("group present").exited().map_err(|_| "could not check Amp bootstrap")? {
                         stop(&mut group).await?;
-                        eprintln!("Amp bootstrap exited");
+                        eprintln!("Amp bootstrap exited ({status})");
                     }
                 }
             }

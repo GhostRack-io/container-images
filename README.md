@@ -293,7 +293,9 @@ release. The run's summary lists the digest references the platform's
 settings take.
 
 An orb keeps the log of `amp orb bootstrap` at
-`/home/user/.cache/amp/logs/bootstrap.log`, begun afresh at each start.
+`/home/user/.cache/amp/logs/bootstrap.log`, begun afresh at each start,
+and the previous start's at `bootstrap.log.1`. When the bootstrap exits,
+the orb's output says so with its exit status.
 
 The coordinator runs sshd for an operator's login as root, when the
 platform has written root's authorized keys and the Ed25519 host key at
