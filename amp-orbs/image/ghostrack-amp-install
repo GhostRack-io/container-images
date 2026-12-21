@@ -19,13 +19,15 @@ install -d -m 0700 "$cache"
 # the cache or publish an unfinished binary.
 exec 9>"$cache/install.lock"
 flock --exclusive --wait 5 9
-if test -f "$binary" && test ! -L "$binary" && test -x "$binary"; then
-    if test "$1" = orb && test -f "$cache/orb-ready"; then
-        exit 0
-    fi
-    if test "$1" = coordinator && verify "$binary"; then
-        exit 0
-    fi
+# Amp's own update in an orb links the canonical path to the copy it keeps
+# in the orb user's home. Keep that link: putting the older pinned binary
+# back over it sends Amp's bootstrap into a restart loop.
+if test "$1" = orb && test -f "$cache/orb-ready" && test -x "$binary"; then
+    exit 0
+fi
+if test "$1" = coordinator && test -f "$binary" && test ! -L "$binary" \
+    && test -x "$binary" && verify "$binary"; then
+    exit 0
 fi
 
 pinned="$cache/amp"

@@ -122,6 +122,20 @@ UPDATE
             /usr/local/sbin/ghostrack-amp-install orb
             test "$(amp --version)" = "fixture-update"
         '
+        # Amp's own updater links the canonical path to the orb user's
+        # copy. The link survives a restart's install.
+        timeout 20s docker exec -i --user 1000:1000 "$sandbox" /bin/sh -es <<'LINK'
+install -d "$HOME/.amp/bin"
+printf '#!/bin/sh\nprintf "fixture-link\\n"\n' > "$HOME/.amp/bin/amp"
+chmod 0755 "$HOME/.amp/bin/amp"
+sudo -n ln -sfn "$HOME/.amp/bin/amp" /usr/local/bin/amp
+LINK
+        # shellcheck disable=SC2016
+        timeout 20s docker exec "$sandbox" /bin/sh -ec '
+            /usr/local/sbin/ghostrack-amp-install orb
+            test "$(readlink /usr/local/bin/amp)" = /home/user/.amp/bin/amp
+            test "$(amp --version)" = "fixture-link"
+        '
         # shellcheck disable=SC2016
         timeout 20s docker exec --user 1000:1000 --env GHOSTRACK_CORE_ORIGIN=invalid "$sandbox" /bin/sh -ec '
             status=0
