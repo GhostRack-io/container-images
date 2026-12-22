@@ -38,8 +38,10 @@ stop_guest() {
     fi
 }
 trap stop_guest EXIT
+# Use the stock systemd boot profile so the guest powers off through the
+# kernel instead of exiting its init in container mode.
 boot_machine qemu_pid port "$boot" "$kernel" "$disk" qcow2 "$cpu" "$memory_mib" 2 420 \
-    renter-image-smoke 37 "$boot/key.pub" log
+    renter-image-smoke 37 "$boot/key.pub" log systemd
 
 guest() {
     ssh_run "$boot/key" "$port" "$boot/known_hosts" "$@"
@@ -99,4 +101,8 @@ esac
 guest poweroff >/dev/null 2>&1 || true
 wait "$qemu_pid"
 qemu_pid=
-grep -aqE '(gigahost|ghostrack)-init: report .*"event":"exited".*"reason":"poweroff"' "$boot/serial.log"
+if ! grep -aqE '(gigahost|ghostrack)-init: report .*"event":"exited".*"reason":"poweroff"' "$boot/serial.log"; then
+    printf '%s: no poweroff report after %s boot\n' "$name" "$mode" >&2
+    tail -n 20 "$boot/serial.log" >&2
+    exit 1
+fi
