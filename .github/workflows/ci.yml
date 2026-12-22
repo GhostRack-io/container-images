@@ -6,7 +6,7 @@
 # the digests pushed) to a release images-<YYYYMMDD>-<n>, the same n. The
 # refresh runner boots the released images before import. The hosted
 # NixOS leg also runs the KVM floor proof and stock boot fixture with the
-# signed platform kernel.
+# signed platform kernel. FreeBSD is prepared as an artifact on check runs.
 #
 # When an ordinary build fails, its entry can carry forward from the
 # latest release with the same digest and this release's dated tag.
@@ -57,6 +57,7 @@ jobs:
     outputs:
       images: ${{ steps.list.outputs.images }}
       publish: ${{ steps.list.outputs.publish }}
+      nixos_release: ${{ steps.list.outputs.nixos_release }}
       date: ${{ steps.number.outputs.date }}
       number: ${{ steps.number.outputs.number }}
     steps:
@@ -69,6 +70,7 @@ jobs:
         run: |
           python3 -I tests/builders_release.py
           python3 -I tests/nixos_release.py
+          python3 -I tests/freebsd_stock.py
           tests/builders-kernel.sh
       - name: List the images
         id: list
@@ -78,15 +80,19 @@ jobs:
         run: |
           repo=$PWD
           . scripts/lib.sh
-          tsv=$(images_tsv)
-          # A check-only ref always exercises NixOS. Main publishes it only
-          # once the VM and backend can handle a mixed release.
-          if [[ $PUBLISH == true && $NIXOS_RELEASE != true ]]; then
-            tsv=$(awk -F '\t' '$1 != "nixos"' <<< "$tsv")
+          nixos_release=false
+          if [[ $NIXOS_RELEASE == true ]]; then
+            nixos_release=true
+          fi
+          if [[ $PUBLISH == true ]]; then
+            tsv=$(release_images_tsv "$nixos_release")
+          else
+            tsv=$(images_tsv)
           fi
           images=$(cut -f1,2 <<< "${tsv}" | tr '\t' ':' | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))')
           echo "images=${images}" >> "$GITHUB_OUTPUT"
           echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "nixos_release=${nixos_release}" >> "$GITHUB_OUTPUT"
       # The release and the dated tags of a publish share its number n: one
       # more than the highest of the day's release tags, so a dated tag
       # that a release names is never pushed again.
@@ -112,6 +118,7 @@ jobs:
     env:
       SELECTED: ${{ matrix.image }}
       NIXOS_ARTIFACT_DIR: ${{ github.workspace }}
+      FREEBSD_ARTIFACT_DIR: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -138,10 +145,10 @@ jobs:
         run: tests/boot.sh --kernel "$NIXOS_ARTIFACT_DIR/nixos-kernel" "$SELECTED"
       - name: Save the tested image
         id: save
-        if: needs.prepare.outputs.publish == 'true'
+        if: needs.prepare.outputs.publish == 'true' || startsWith(matrix.image, 'freebsd:')
         run: |
           echo "slug=$(tr ':.' '--' <<< "$SELECTED")" >> "$GITHUB_OUTPUT"
-          if [[ $SELECTED != nixos:* ]]; then
+          if [[ $SELECTED != nixos:* && $SELECTED != freebsd:* ]]; then
             podman save --format oci-archive -o image.tar "localhost/ghostrack-images/$SELECTED"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -151,6 +158,7 @@ jobs:
           path: |
             image.tar
             nixos-build.json
+            ${{ startsWith(matrix.image, 'freebsd:') && 'FREEBSD-SOURCE.md' || '' }}
           retention-days: 1
           if-no-files-found: error
 
@@ -316,13 +324,14 @@ jobs:
           path: pushed
       - name: Write images.json
         env:
+          NIXOS_RELEASE: ${{ needs.prepare.outputs.nixos_release }}
           DATE: ${{ needs.prepare.outputs.date }}
           NUMBER: ${{ needs.prepare.outputs.number }}
         run: |
           set -euo pipefail
           repo=$PWD
           . scripts/lib.sh
-          images_tsv | python3 -c '
+          release_images_tsv "$NIXOS_RELEASE" | python3 -c '
           import glob, json, sys
           pushed = {}
           for path in glob.glob("pushed/*/pushed.json"):

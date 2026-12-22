@@ -3,18 +3,20 @@
 # the local tag of a built image. Source it after setting ${repo}.
 
 # images_tsv: one line per image of images.toml, checked, in its order:
-# name, version, family, init, stop signal, base or flake, display name, minimum
-# memory in bytes, x86-64 level, separated by tabs.
+# name, version, family, init, stop signal, source, display name, minimum
+# memory in bytes, x86-64 level, separated by tabs. The source is a base image
+# or flake URL, or a JSON archive pin for FreeBSD (whose stop signal is null).
 images_tsv() {
     # shellcheck disable=SC2154 # the sourcing script sets repo
     python3 - "${repo}/images.toml" << 'PYTHON'
-import re, sys, tomllib
+import json, re, sys, tomllib
 
 FIELDS = ["name", "version", "family", "init", "stop_signal", "base", "display_name",
           "minimum_memory_bytes", "x86_64_level"]
 MIB = 1048576
-INITS = {"systemd": ("debian", "ubuntu", "rhel", "arch", "nixos"), "openrc": ("alpine",)}
-STOP = {"systemd": 37, "openrc": 12}
+INITS = {"systemd": ("debian", "ubuntu", "rhel", "arch", "nixos"),
+         "openrc": ("alpine",), "rc": ("freebsd",)}
+STOP = {"systemd": 37, "openrc": 12, "rc": None}
 
 def die(message):
     sys.exit(f"images.toml: {message}")
@@ -25,11 +27,22 @@ if not images:
     die("no [[image]] entry")
 seen = set()
 for image in images:
-    if image.get("family") == "nixos" and set(image) == set(FIELDS) - {"base"} | {"flake"}:
+    family = image.get("family")
+    if family == "freebsd" and set(image) == set(FIELDS) - {"base", "stop_signal"} | {"archive"}:
+        archive = image.pop("archive")
+        if not isinstance(archive, dict) or set(archive) != {"url", "sha256", "manifest"} or \
+                not all(isinstance(value, str) for value in archive.values()) or \
+                not re.fullmatch(r"https://download\.freebsd\.org/[a-zA-Z0-9./_-]+\.txz", archive["url"]) or \
+                not re.fullmatch(r"[0-9a-f]{64}", archive["sha256"]) or \
+                not re.fullmatch(r"sha256:[0-9a-f]{64}", archive["manifest"]):
+            die("FreeBSD requires an official HTTPS archive with archive and manifest digests")
+        image["base"] = json.dumps(archive, separators=(",", ":"))
+        image["stop_signal"] = None
+    elif family == "nixos" and set(image) == set(FIELDS) - {"base"} | {"flake"}:
         image["base"] = image.pop("flake")
         if image["base"] != "https://github.com/GhostRack-io/nixos-ghostrack.git":
             die("NixOS requires the GhostRack public flake")
-    elif sorted(image) != sorted(FIELDS) or image.get("family") == "nixos":
+    elif set(image) != set(FIELDS) or family in ("nixos", "freebsd"):
         die(f"unexpected image fields {sorted(image)}")
     key = f"{image['name']}:{image['version']}"
     if not re.fullmatch(r"[a-z0-9]+", image["name"]) or not re.fullmatch(r"[0-9][0-9.]*|edge|rolling", image["version"]):
@@ -41,7 +54,7 @@ for image in images:
         die(f"{key}: init {image['init']} does not fit family {image['family']}")
     if image["stop_signal"] != STOP[image["init"]]:
         die(f"{key}: the stop signal of {image['init']} is {STOP[image['init']]}")
-    if image["family"] != "nixos" and not re.fullmatch(r"docker\.io/[a-z0-9._/-]+:[a-z0-9._-]+@sha256:[0-9a-f]{64}", image["base"]):
+    if family not in ("nixos", "freebsd") and not re.fullmatch(r"docker\.io/[a-z0-9._/-]+:[a-z0-9._-]+@sha256:[0-9a-f]{64}", image["base"]):
         die(f"{key}: the base is not a Docker Hub image by tag and digest")
     if "\t" in image["display_name"]:
         die(f"{key}: the display name holds a tab")
@@ -51,8 +64,22 @@ for image in images:
     level = image["x86_64_level"]
     if type(level) is not int or level not in (1, 2, 3, 4):
         die(f"{key}: x86_64_level is not 1, 2, 3 or 4")
-    print("\t".join(str(image[field]) for field in FIELDS))
+    print("\t".join("null" if image[field] is None else str(image[field]) for field in FIELDS))
 PYTHON
+}
+
+# release_images_tsv INCLUDE_NIXOS: images supported by the release importer.
+# INCLUDE_NIXOS is true for the Linux boot tests and follows NIXOS_RELEASE for
+# publishing. The Docker Hub updater only uses registry bases.
+release_images_tsv() {
+    images_tsv | awk -F '\t' -v nixos="$1" '
+        ($4 == "systemd" || $4 == "openrc") && ($3 != "nixos" || nixos == "true")
+    '
+}
+
+# has_linux_images reads selected TSV lines on standard input.
+has_linux_images() {
+    awk -F '\t' '$3 != "freebsd" { found=1 } END { exit !found }'
 }
 
 # image_tag NAME VERSION: the tag scripts/build.sh gives the image.
@@ -65,7 +92,7 @@ image_tag() {
 # arguments; an argument that selects nothing is an error.
 select_images() {
     local all line want found
-    all=$(images_tsv)
+    all=$(images_tsv) || return
     if [[ $# == 0 ]]; then
         echo "${all}"
         return

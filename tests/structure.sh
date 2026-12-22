@@ -6,26 +6,28 @@
 #
 #   tests/structure.sh [NAME[:VERSION]...]   (every image without arguments)
 #
-# Each image is the one scripts/build.sh tagged
-# (localhost/ghostrack-images/<name>:<version>), or STRUCTURE_IMAGE=REF for
-# a single NAME:VERSION. Needs podman, python3 and readelf (binutils).
+# Linux images use the tag from scripts/build.sh, or STRUCTURE_IMAGE=REF
+# for a single NAME:VERSION. They need Podman and readelf (binutils).
+# The FreeBSD check reads image.tar from FREEBSD_ARTIFACT_DIR.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/lib.sh
 . "${repo}/scripts/lib.sh"
 
-for tool in podman python3 readelf; do
-    command -v "${tool}" > /dev/null || { echo "structure.sh: ${tool} is not installed" >&2; exit 1; }
-done
 selected=$(select_images "$@")
 if [[ -n ${STRUCTURE_IMAGE:-} && $(wc -l <<< "${selected}") != 1 ]]; then
     echo "structure.sh: STRUCTURE_IMAGE names one image; select one NAME:VERSION" >&2
     exit 1
 fi
-work=$(mktemp -d "${TMPDIR:-/tmp}/container-images-structure.XXXXXX")
-trap 'rm -rf "${work}"' EXIT
-masked_units=$(grep -v -E '^(#|$)' "${repo}/common/masked-units" | tr '\n' ' ')
+if has_linux_images <<< "${selected}"; then
+    for tool in podman readelf; do
+        command -v "${tool}" > /dev/null || { echo "structure.sh: ${tool} is not installed" >&2; exit 1; }
+    done
+    work=$(mktemp -d "${TMPDIR:-/tmp}/container-images-structure.XXXXXX")
+    trap 'rm -rf "${work}"' EXIT
+    masked_units=$(grep -v -E '^(#|$)' "${repo}/common/masked-units" | tr '\n' ' ')
+fi
 failures=0
 
 fail() {
@@ -197,7 +199,17 @@ needed_level() {
     echo "${needed:-1}"
 }
 
-while IFS=$'\t' read -r -u 3 name version family init stop_signal _base display_name memory level; do
+while IFS=$'\t' read -r -u 3 name version family init stop_signal base display_name memory level; do
+    if [[ ${family} == freebsd ]]; then
+        if [[ -n ${STRUCTURE_IMAGE:-} ]]; then
+            echo "structure.sh: FreeBSD uses the prepared archive, without STRUCTURE_IMAGE" >&2
+            exit 1
+        fi
+        artifact_dir=${FREEBSD_ARTIFACT_DIR:-${TMPDIR:-/tmp}/ghostrack-freebsd}
+        echo "structure.sh: ${name}:${version} from ${artifact_dir}/image.tar"
+        "$repo/scripts/freebsd.sh" verify "$base" "$artifact_dir/image.tar" || fail "FreeBSD archive verification failed"
+        continue
+    fi
     image=${STRUCTURE_IMAGE:-$(image_tag "${name}" "${version}")}
     before=${failures}
     echo "structure.sh: ${image} (${display_name})"

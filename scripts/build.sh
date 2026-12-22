@@ -1,6 +1,6 @@
 #!/bin/bash
-# Builds stock images with podman, as images.toml describes them, and tags
-# each localhost/ghostrack-images/<name>:<version>.
+# Builds the stock images in images.toml. Tags Linux images with Podman
+# and saves the FreeBSD check image as an OCI archive.
 #
 #   scripts/build.sh [NAME[:VERSION]...]     (every image without arguments)
 #
@@ -11,13 +11,20 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/lib.sh
 . "${repo}/scripts/lib.sh"
 
-command -v podman > /dev/null || { echo "build.sh: podman is not installed" >&2; exit 1; }
 selected=$(select_images "$@")
+if has_linux_images <<< "${selected}"; then
+    command -v podman > /dev/null || { echo "build.sh: podman is not installed" >&2; exit 1; }
+fi
 revision=$(git -C "${repo}" rev-parse HEAD 2> /dev/null || echo unknown)
 
 while IFS=$'\t' read -r -u 3 name version family _init _stop base display_name memory level; do
     tag=$(image_tag "${name}" "${version}")
     echo "build.sh: ${tag} from ${base}"
+    if [[ ${family} == freebsd ]]; then
+        artifact_dir=${FREEBSD_ARTIFACT_DIR:-${TMPDIR:-/tmp}/ghostrack-freebsd}
+        "$repo/scripts/freebsd.sh" build "$base" "$version" "$artifact_dir"
+        continue
+    fi
     if [[ ${family} == nixos ]]; then
         artifact_dir=${NIXOS_ARTIFACT_DIR:-${TMPDIR:-/tmp}/ghostrack-nixos}
         mkdir -p -- "$artifact_dir"

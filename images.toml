@@ -1,17 +1,20 @@
 # The stock images, one [[image]] each. scripts/build.sh builds them,
-# tests/ checks them, CI publishes them as ghcr.io/ghostrack-io/<name>:<version>.
+# tests/ checks them, and CI publishes release images to ghcr.io/ghostrack-io.
 #
 #   name          the package name on GHCR
 #   version       the distribution's version, the image's tag
 #   display_name  the name people read
-#   family        images/<family>/Containerfile builds it
-#   init          systemd or openrc
+#   family        the upstream distribution or Containerfile family
+#   init          systemd, openrc or rc
 #   stop_signal   the signal on which the image's init shuts down, as a
 #                 number: 37 (SIGRTMIN+3) for systemd, 12 (SIGUSR2) for
-#                 busybox init running OpenRC
+#                 busybox init running OpenRC. The FreeBSD appliance runs
+#                 the shutdown command for rc.
 #   base          the official image, by tag and digest; scripts/update-bases.sh
 #                 moves the digests (and a released Alpine's version
 #                 to its current release)
+#   archive       the official FreeBSD OCI archive URL, archive SHA-256 and
+#                 leaf manifest digest for the check build
 #   minimum_memory_bytes
 #                 the smallest memory an instance of the image is given: its
 #                 package manager works and its timers' services run in it
@@ -162,4 +165,14 @@ init = "systemd"
 stop_signal = 37
 flake = "https://github.com/GhostRack-io/nixos-ghostrack.git"
 minimum_memory_bytes = 268_435_456 # 256 MiB
+x86_64_level = 1
+
+[[image]]
+name = "freebsd"
+version = "15.2"
+display_name = "FreeBSD 15.2"
+family = "freebsd"
+init = "rc"
+archive = { url = "https://download.freebsd.org/releases/OCI-IMAGES/15.2-RELEASE/amd64/Latest/FreeBSD-15.2-RELEASE-amd64-container-image-notoolchain.txz", sha256 = "af75792532f8ffc9ec1b99cd5d04dacc3052d5748e93824ef569287a8118771d", manifest = "sha256:a9c77fe5ec3eb9a463f800a0eed71d24b514eed84b368ed068228be843e5ee51" }
+minimum_memory_bytes = 536_870_912 # 512 MiB
 x86_64_level = 1

@@ -97,7 +97,7 @@ and boot checks guard against shipping build-time lock state.
 ## Building and testing
 
 ```sh
-scripts/build.sh [NAME[:VERSION]...]       # podman; tags localhost/ghostrack-images/<name>:<version>
+scripts/build.sh [NAME[:VERSION]...]       # tags Linux images with Podman and prepares the FreeBSD archive
 tests/structure.sh [NAME[:VERSION]...]     # checks the built images without booting them
 tests/boot.sh --kernel DIR [NAME[:VERSION]...]
 tests/arch-stale-base.sh                   # Arch Linux from an old base
@@ -105,9 +105,10 @@ python3 -I tests/builders_release.py       # the builder images' release script
 tests/builders-kernel.sh                   # the builder kernel's signature checks
 ```
 
-A bare name selects every version of it; no name selects every image.
+A bare name selects every version of it. With no names, build and structure
+checks cover every image and the Linux boot fixture covers the Linux images.
 
-`tests/structure.sh` checks that an image holds no host key, machine ID,
+`tests/structure.sh` checks that a Linux image holds no host key, machine ID,
 random seed, pacman keyring or password hash, that the SSH policy is in force
 (`sshd -T`, after `ssh-keygen -A` in a throwaway container), the masked
 units, the services enabled at boot, the init at `/sbin/init`, the
@@ -115,7 +116,7 @@ packages above, that its C library and init need the x86-64 level
 `images.toml` gives (their `x86 ISA needed` notes, read with `readelf`),
 and the image's labels, command and stop signal.
 
-`tests/boot.sh` boots each image as a container machine under QEMU with
+`tests/boot.sh` boots each Linux image as a container machine under QEMU with
 KVM, with a kernel-linux release's `bzImage` and `initramfs.cpio.zst` in
 `DIR` (kernel-linux's `scripts/build.sh` makes them, or
 `builders/kernel.sh` fetches the platform's current release, below). Its
@@ -148,10 +149,31 @@ must trust the packagers who have signed packages since, whose keys the
 base's keyring lacks (a pinned base is up to a month old when CI rebuilds
 it). It downloads about a gigabyte and is not part of CI.
 
+### FreeBSD check image
+
+Check builds prepare the pinned FreeBSD 15.2 amd64 `notoolchain` OCI
+archive and verify its manifest, config and gzip layer. The structure check
+reads the FreeBSD filesystem as data. The check job uploads
+`image-freebsd-15-2` with `image.tar` and the
+[FreeBSD source notice](FREEBSD-SOURCE.md). The FreeBSD image is outside the
+publishing matrix.
+
+Build and check locally with Skopeo, curl and Python 3.11 or later:
+
+```sh
+export FREEBSD_ARTIFACT_DIR="$PWD/freebsd-check"
+scripts/build.sh freebsd:15.2
+tests/structure.sh freebsd:15.2
+```
+
+Set `FREEBSD_SOURCE_ARCHIVE` to a downloaded copy of the official archive
+to reuse it. The build checks the same pinned checksum for either input.
+Boot testing requires the FreeBSD appliance.
+
 ## Publishing
 
-[CI](.github/workflows/ci.yml) builds every image and runs
-`tests/structure.sh` on pull requests and pushes. On `main` (a push, a
+[CI](.github/workflows/ci.yml) builds and checks the stock images on pull
+requests and pushes. On `main` (a push, a
 weekly scheduled run, which rebuilds the images with their distributions'
 updates whether or not a base moved, or a run started by hand) it then
 pushes the tested images to `ghcr.io/ghostrack-io/<name>:<version>` and

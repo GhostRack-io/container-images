@@ -9,7 +9,7 @@
 # keyring and keeps them, and a poweroff inside ends the machine with a
 # poweroff report.
 #
-#   tests/boot.sh --kernel DIR [NAME[:VERSION]...]   (every image without names)
+#   tests/boot.sh --kernel DIR [NAME[:VERSION]...]   (every Linux image without names)
 #
 # Three instances an image, each at the image's minimum memory
 # (images.toml): a first one and a second from fresh disks (an Arch one
@@ -60,12 +60,19 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ -n ${kernel_dir} ]] || usage
+if [[ $# == 0 ]]; then
+    selected=$(release_images_tsv true)
+else
+    selected=$(select_images "$@")
+    if awk -F '\t' '$3 == "freebsd" { found=1 } END { exit !found }' <<< "${selected}"; then
+        die "FreeBSD needs the FreeBSD appliance proof"
+    fi
+fi
 [[ -f ${kernel_dir}/bzImage && -f ${kernel_dir}/initramfs.cpio.zst ]] || die "no bzImage and initramfs.cpio.zst in ${kernel_dir}"
 for tool in podman qemu-system-x86_64 mkfs.ext4 ssh ssh-keygen timeout python3; do
     command -v "${tool}" > /dev/null || die "${tool} is not installed"
 done
 [[ -r /dev/kvm && -w /dev/kvm ]] || die "/dev/kvm is not usable"
-selected=$(select_images "$@")
 
 disk_size=2G
 ssh_wait_seconds=180
