@@ -155,13 +155,13 @@ Check builds prepare the pinned FreeBSD 15.2 amd64 `notoolchain` OCI
 archive and verify its manifest, config and gzip layer. The structure check
 reads the FreeBSD filesystem as data. The check job uploads
 `image-freebsd-15-2` with `image.tar` and the
-[FreeBSD source notice](FREEBSD-SOURCE.md). The FreeBSD image is outside the
-publishing matrix.
+[FreeBSD source notice](FREEBSD-SOURCE.md). The image is a check artifact
+pending stock catalog support for FreeBSD.
 
-Build and check locally with Skopeo, curl and Python 3.11 or later:
+The local build and structure check use Skopeo, curl and Python 3.11 or later.
 
 ```sh
-export FREEBSD_ARTIFACT_DIR="$PWD/freebsd-check"
+export FREEBSD_ARTIFACT_DIR="$PWD/out/freebsd-check"
 scripts/build.sh freebsd:15.2
 tests/structure.sh freebsd:15.2
 ```

@@ -25,14 +25,20 @@ mkdir -p -- "$artifacts"
 work=$(mktemp -d "${TMPDIR:-/tmp}/ghostrack-freebsd.XXXXXX")
 staged=
 trap 'rm -rf -- "$work"; if [[ -n $staged ]]; then rm -f -- "$staged"; fi' EXIT
+archive="$work/official.txz"
+max_archive_bytes=134217728
 if [[ -n ${FREEBSD_SOURCE_ARCHIVE:-} ]]; then
-    archive=$FREEBSD_SOURCE_ARCHIVE
-    [[ -f $archive ]] || { echo "freebsd.sh: source archive must be a regular file" >&2; exit 1; }
+    [[ -f $FREEBSD_SOURCE_ARCHIVE ]] || { echo "freebsd.sh: source archive must be a regular file" >&2; exit 1; }
+    # Keep the checked bytes in the build directory for Skopeo.
+    head -c "$((max_archive_bytes + 1))" < "$FREEBSD_SOURCE_ARCHIVE" > "$archive"
 else
-    archive="$work/official.txz"
     curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
         --connect-timeout 15 --max-time 180 --retry 2 --retry-max-time 240 \
-        --max-filesize 134217728 --output "$archive" "$url"
+        --max-filesize "$max_archive_bytes" --output "$archive" "$url"
+fi
+if [[ $(stat -c %s -- "$archive") -gt $max_archive_bytes ]]; then
+    echo "freebsd.sh: source archive exceeds $max_archive_bytes bytes" >&2
+    exit 1
 fi
 actual=$(sha256sum < "$archive")
 if [[ ${actual%% *} != "$archive_digest" ]]; then
