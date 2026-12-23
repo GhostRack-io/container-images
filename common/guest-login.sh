@@ -123,11 +123,13 @@ if [ -z "${GHOSTRACK_NETWORK_SHOWN:-}" ]; then
         }
 
         guest_os() {
-            LC_ALL=C awk '
+            LC_ALL=C awk -v apostrophe="'" '
                 /^PRETTY_NAME=/ {
                     sub(/^PRETTY_NAME=/, "")
-                    sub(/^"/, "")
-                    sub(/"$/, "")
+                    quote = substr($0, 1, 1)
+                    if (length($0) >= 2 && (quote == "\"" || quote == apostrophe) &&
+                        substr($0, length($0), 1) == quote)
+                        $0 = substr($0, 2, length($0) - 2)
                     print
                     exit
                 }
