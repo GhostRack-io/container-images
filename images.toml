@@ -81,12 +81,12 @@ x86_64_level = 1
 
 [[image]]
 name = "alpine"
-version = "3.24"
-display_name = "Alpine Linux 3.24"
+version = "3.25"
+display_name = "Alpine Linux 3.25"
 family = "alpine"
 init = "openrc"
 stop_signal = 12
-base = "docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
+base = "docker.io/library/alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
 minimum_memory_bytes = 268_435_456 # 256 MiB
 x86_64_level = 1
 
