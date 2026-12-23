@@ -42,7 +42,7 @@ async fn supervise(
                 _ = health.tick(), if group.is_some() => {
                     if let Some(status) = group.as_mut().expect("group present").exited().map_err(|_| "could not check Amp bootstrap")? {
                         stop(&mut group).await?;
-                        eprintln!("Amp bootstrap exited ({status})");
+                        log!("Amp bootstrap exited ({status})");
                     }
                 }
             }
@@ -68,9 +68,9 @@ async fn supervise(
                         backoff = Backoff::default();
                         continue;
                     }
-                    eprintln!("could not start Amp bootstrap");
+                    log!("could not start Amp bootstrap");
                 } else {
-                    eprintln!("invalid orb bootstrap response");
+                    log!("invalid orb bootstrap response");
                 }
                 backoff.take()
             }

@@ -1,3 +1,11 @@
+/// Writes one line to stderr, prefixed with the UTC time, for the
+/// instance's container log.
+macro_rules! log {
+    ($($argument:tt)*) => {
+        eprintln!("{} {}", crate::core::timestamp(), format_args!($($argument)*))
+    };
+}
+
 mod child;
 mod coordinator;
 mod core;

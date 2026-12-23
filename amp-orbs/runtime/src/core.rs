@@ -2,7 +2,7 @@ use std::{
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use nix::libc;
@@ -20,6 +20,39 @@ const GUEST_PATH: &str = "/api/mut/v1/apps/amp_orbs/guest";
 const POLL_TIMEOUT: Duration = Duration::from_secs(40);
 const SHORT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REQUEST: usize = 128 * 1024;
+
+/// The current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn timestamp() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    format_timestamp(seconds)
+}
+
+fn format_timestamp(seconds: u64) -> String {
+    let (days, time) = (seconds / 86_400, seconds % 86_400);
+    // Days since 1970 to a civil date (Howard Hinnant's algorithm).
+    let shifted = days + 719_468;
+    let era = shifted / 146_097;
+    let day_of_era = shifted % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 {
+        march_month + 3
+    } else {
+        march_month - 9
+    };
+    let year = era * 400 + year_of_era + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        time / 3600,
+        time / 60 % 60,
+        time % 60
+    )
+}
 
 #[derive(Clone, Copy)]
 pub enum Failure {
@@ -55,9 +88,9 @@ impl Failure {
 
     pub fn log(self, operation: &str) {
         match self {
-            Self::Status(status, _) => eprintln!("{operation} returned HTTP {}", status.as_u16()),
-            Self::Unavailable => eprintln!("{operation} unavailable"),
-            Self::Invalid => eprintln!("invalid {operation} response"),
+            Self::Status(status, _) => log!("{operation} returned HTTP {}", status.as_u16()),
+            Self::Unavailable => log!("{operation} unavailable"),
+            Self::Invalid => log!("invalid {operation} response"),
         }
     }
 }
@@ -343,6 +376,14 @@ async fn read<T: DeserializeOwned>(
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_are_utc_dates() {
+        assert_eq!(format_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_timestamp(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(format_timestamp(1_797_956_102), "2026-12-22T16:15:02Z");
+        assert_eq!(format_timestamp(4_107_542_399), "2100-02-28T23:59:59Z");
+    }
     use axum::{
         Json, Router, extract::State, http::HeaderMap, response::IntoResponse, routing::post,
     };

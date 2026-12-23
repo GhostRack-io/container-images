@@ -371,7 +371,7 @@ pub fn orb(token: &str, amp_url: Option<&str>) -> io::Result<Group> {
             Output::File(file)
         }
         Err(error) => {
-            eprintln!("could not open the Amp bootstrap log: {error}");
+            log!("could not open the Amp bootstrap log: {error}");
             command.arg("/dev/null");
             Output::Discard
         }
@@ -401,7 +401,7 @@ fn orb_log(home: &Path, uid: u32) -> io::Result<(PathBuf, File)> {
     if let Err(error) = std::fs::rename(&path, directory.join("bootstrap.log.1"))
         && error.kind() != io::ErrorKind::NotFound
     {
-        eprintln!("could not keep the previous Amp bootstrap log: {error}");
+        log!("could not keep the previous Amp bootstrap log: {error}");
     }
     let file = OpenOptions::new()
         .append(true)

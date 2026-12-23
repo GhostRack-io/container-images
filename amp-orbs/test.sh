@@ -183,6 +183,8 @@ timeout 40s docker run --rm --network none --entrypoint /bin/sh "$coordinator" -
 # The operator's sshd: key-only root with the platform's host key, up while
 # the Amp CLI install fails, and nothing recorded per connection.
 timeout 120s docker run --rm -i --network none --entrypoint /bin/bash "$coordinator" -es <<'LOGIN'
+# The runtime prefixes each of its lines with the UTC time.
+stamp='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
 # errexit ignores a command negated with !.
 refute() {
     if "$@"; then
@@ -243,7 +245,7 @@ install -m 0600 /run/operator.pub /root/.ssh/authorized_keys
 start
 sleep 0.5
 refute sshd_running
-grep -qx 'SSH keys without a host key, sshd not started' /run/runtime.log
+grep -Eqx "$stamp SSH keys without a host key, sshd not started" /run/runtime.log
 stop
 
 install -m 0600 /run/host_key /etc/ssh/ssh_host_ed25519_key
@@ -299,7 +301,7 @@ done
 test "$(sort -u /run/install-runs)" = coordinator
 test "$(wc -l < /run/install-runs)" -ge 2
 kill -0 "$runtime"
-grep -qx 'Amp CLI installation failed, retrying in 5 s' /run/runtime.log
+grep -Eqx "$stamp Amp CLI installation failed, retrying in 5 s" /run/runtime.log
 grep -qx 'fixture install failure' /run/runtime.log
 find /var/log /var/lib -printf '%p %y %s %T@\n' | sort > /run/records-after
 diff /run/records-before /run/records-after

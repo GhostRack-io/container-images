@@ -342,7 +342,7 @@ impl Supervisor {
                         self.apply(answer).await?;
                         continue;
                     }
-                    eprintln!("invalid coordinator connections response");
+                    log!("invalid coordinator connections response");
                     backoff.take()
                 }
                 Ok(_) => backoff.take(),
@@ -453,7 +453,7 @@ pub async fn start(shutdown: impl Future<Output = ()>) -> Result<(), &'static st
             }
             Some(()) = adopted.recv() => {
                 if child::reap_orphans().is_err() {
-                    eprintln!("could not reap orphaned processes");
+                    log!("could not reap orphaned processes");
                 }
             }
         }
@@ -495,7 +495,7 @@ impl Login {
             return false;
         }
         if !self.host_key.exists() {
-            eprintln!("SSH keys without a host key, sshd not started");
+            log!("SSH keys without a host key, sshd not started");
             return false;
         }
         true
@@ -528,11 +528,11 @@ impl Login {
                     backoff = Backoff::default();
                 }
                 match status {
-                    Ok(status) => eprintln!("sshd exited with {status}"),
-                    Err(_) => eprintln!("sshd exited"),
+                    Ok(status) => log!("sshd exited with {status}"),
+                    Err(_) => log!("sshd exited"),
                 }
             } else {
-                eprintln!("could not start sshd");
+                log!("could not start sshd");
             }
             tokio::select! {
                 () = &mut stop => return Ok(()),
@@ -579,7 +579,7 @@ impl Installer {
                 }
             }
             let delay = self.backoff.take();
-            eprintln!(
+            log!(
                 "Amp CLI installation failed, retrying in {} s",
                 delay.as_secs()
             );
