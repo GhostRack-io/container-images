@@ -202,7 +202,9 @@ Each entry of `images.json` has the image's `name`, `version`,
 `13-20261019-1`), `init`, `stop_signal`, `ssh_user`,
 `minimum_memory_bytes` and `x86_64_level`. The `reference` is
 `ghcr.io/ghostrack-io/<name>@sha256:<hex>`, repository and digest
-without a tag, which names one image for good.
+without a tag, which names one image for good. An image whose sshd takes
+SSH key types that only some images take, as the tests read them from its
+`sshd -T`, names them in `extra_ssh_key_types` (`ssh-mldsa44-ed25519`).
 
 A monthly [workflow](.github/workflows/update-bases.yml) runs
 `scripts/update-bases.sh`, which moves each base to the digest its tag

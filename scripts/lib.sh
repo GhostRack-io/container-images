@@ -110,3 +110,35 @@ select_images() {
         [[ -n ${found} ]] || { echo "no image ${want} in images.toml" >&2; return 1; }
     done
 }
+
+# ssh_key_types_check: which SSH key types the sshd of an image takes for
+# root of those that only some images take, as POSIX sh for inside the image
+# or an instance of it. Prints `ssh_key_type TYPE` for each it takes, then
+# `ssh_key_types measured`; without that line `sshd -T` failed. OpenSSH
+# prints the keyword in lower case up to 10.5 and in its usual case since;
+# an sshd that does not print it takes none.
+# shellcheck disable=SC2016,SC2034 # expanded by the image's shell; the tests use it
+ssh_key_types_check='
+sshd=$(command -v sshd || echo /usr/sbin/sshd)
+if settings=$("${sshd}" -T -C user=root,host=localhost,addr=127.0.0.1 2> /dev/null); then
+    accepted=$(echo "${settings}" | awk "tolower(\$1) == \"pubkeyacceptedalgorithms\" { print \$2 }")
+    for type in ssh-mldsa44-ed25519; do
+        case ",${accepted}," in
+            *",${type},"*) echo "ssh_key_type ${type}" ;;
+        esac
+    done
+    echo "ssh_key_types measured"
+fi
+'
+
+# save_ssh_key_types: prints the types in the lines of ssh_key_types_check
+# on standard input, and saves them, one a line, in SSH_KEY_TYPES_FILE when
+# it is set, for the image's entry in images.json.
+save_ssh_key_types() {
+    local types
+    types=$(sed -n 's/^ssh_key_type //p')
+    echo "  extra SSH key types: ${types:-none}"
+    if [[ -n ${SSH_KEY_TYPES_FILE:-} ]]; then
+        echo "${types}" > "${SSH_KEY_TYPES_FILE}"
+    fi
+}

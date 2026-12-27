@@ -8,6 +8,8 @@
 #
 # Linux images use the tag from scripts/build.sh, or STRUCTURE_IMAGE=REF
 # for a single NAME:VERSION. They need Podman and readelf (binutils).
+# SSH_KEY_TYPES_FILE=FILE, also for a single one, saves the SSH key types
+# only some images take that its sshd takes (NixOS: tests/boot.sh).
 # The FreeBSD check reads image.tar from FREEBSD_ARTIFACT_DIR.
 set -euo pipefail
 
@@ -18,6 +20,10 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 selected=$(select_images "$@")
 if [[ -n ${STRUCTURE_IMAGE:-} && $(wc -l <<< "${selected}") != 1 ]]; then
     echo "structure.sh: STRUCTURE_IMAGE names one image; select one NAME:VERSION" >&2
+    exit 1
+fi
+if [[ -n ${SSH_KEY_TYPES_FILE:-} && $(wc -l <<< "${selected}") != 1 ]]; then
+    echo "structure.sh: SSH_KEY_TYPES_FILE is of one image; select one NAME:VERSION" >&2
     exit 1
 fi
 if has_linux_images <<< "${selected}"; then
@@ -269,13 +275,15 @@ PYTHON
         fail "the C library or the init needs x86-64 level ${needed}; images.toml says ${level}"
     fi
     # shellcheck disable=SC2086 # one unit a word
-    inside_out=$(podman run --rm --network none --entrypoint /bin/sh "${image}" -c "${inside}" sh "${init}" "${family}" "${version}" ${masked_units} 2>&1) \
+    inside_out=$(podman run --rm --network none --entrypoint /bin/sh "${image}" -c "${inside}${ssh_key_types_check}" sh "${init}" "${family}" "${version}" ${masked_units} 2>&1) \
         || fail "the checks inside the image did not run: ${inside_out}"
     while IFS= read -r line; do
         case ${line} in
             FAIL\ *) fail "${line#FAIL }" ;;
         esac
     done <<< "${inside_out}"
+    grep -q -x "ssh_key_types measured" <<< "${inside_out}" || fail "sshd -T does not say which SSH key types it takes"
+    save_ssh_key_types <<< "${inside_out}"
     [[ ${failures} == "${before}" ]] && echo "  ok"
 done 3<<< "${selected}"
 

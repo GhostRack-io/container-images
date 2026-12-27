@@ -24,7 +24,8 @@
 # uses, is kernel-linux's to test. Needs podman, qemu-system-x86_64,
 # /dev/kvm, mkfs.ext4, ssh, ssh-keygen, python3 and network access for the
 # mirrors. There is no vsock device here, so the reports are read from the
-# serial console.
+# serial console. SSH_KEY_TYPES_FILE=FILE, for a single image, saves the SSH
+# key types only some images take that its sshd takes.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -68,6 +69,7 @@ else
         die "FreeBSD needs the FreeBSD appliance proof"
     fi
 fi
+[[ -z ${SSH_KEY_TYPES_FILE:-} || $(wc -l <<< "${selected}") == 1 ]] || die "SSH_KEY_TYPES_FILE is of one image; select one NAME:VERSION"
 [[ -f ${kernel_dir}/bzImage && -f ${kernel_dir}/initramfs.cpio.zst ]] || die "no bzImage and initramfs.cpio.zst in ${kernel_dir}"
 for tool in podman qemu-system-x86_64 mkfs.ext4 ssh ssh-keygen timeout python3; do
     command -v "${tool}" > /dev/null || die "${tool} is not installed"
@@ -290,7 +292,7 @@ boot_instance() {
         show_logs
         return
     fi
-    instance_ssh sh -s "${init}" "${mirrors:-no-mirrors}" "${family}" <<< "${inside}" > "${case_dir}/inside.txt" 2>&1 || true
+    instance_ssh sh -s "${init}" "${mirrors:-no-mirrors}" "${family}" <<< "${inside}${ssh_key_types_check}" > "${case_dir}/inside.txt" 2>&1 || true
     local login
     login=$(TERM=xterm instance_ssh timeout 10 tty <<< '[ -t 0 ] && exit 0' 2>&1) || fail "${name}: interactive SSH login failed"
     [[ ${login} == *"_____"*"_____"* && ${login} == *$'\e[1;95m'* ]] \
@@ -346,6 +348,8 @@ check_instance() {
     [[ $(value route) == "default via 10.115.0.1 dev eth0"* ]] || fail "${name}: the default route is $(value route)"
     [[ $(value dns) == 10.115.0.3 ]] || fail "${name}: the name servers are $(value dns)"
     [[ $(value hostkey) == SHA256:* ]] || fail "${name}: no ed25519 host key"
+    [[ $(value ssh_key_types) == measured ]] || fail "${name}: sshd -T does not say which SSH key types it takes"
+    save_ssh_key_types < "${case_dir}/inside.txt"
     if [[ ${family} == arch && ! $(value pacman_secret) =~ ^[0-9A-F]{40}$ ]]; then
         fail "${name}: the first-boot unit made no pacman keyring (secret key: '$(value pacman_secret)')"
     fi

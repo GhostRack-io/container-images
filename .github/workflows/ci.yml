@@ -71,6 +71,7 @@ jobs:
           python3 -I tests/builders_release.py
           python3 -I tests/nixos_release.py
           python3 -I tests/freebsd_stock.py
+          python3 -I tests/ssh_key_types.py
           tests/builders-kernel.sh
       - name: List the images
         id: list
@@ -119,6 +120,8 @@ jobs:
       SELECTED: ${{ matrix.image }}
       NIXOS_ARTIFACT_DIR: ${{ github.workspace }}
       FREEBSD_ARTIFACT_DIR: ${{ github.workspace }}
+      # What the tests measured of the image's sshd, for its images.json entry.
+      SSH_KEY_TYPES_FILE: ${{ github.workspace }}/ssh-key-types
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,6 +161,7 @@ jobs:
           path: |
             image.tar
             nixos-build.json
+            ssh-key-types
             ${{ startsWith(matrix.image, 'freebsd:') && 'FREEBSD-SOURCE.md' || '' }}
           retention-days: 1
           if-no-files-found: error
@@ -247,6 +251,8 @@ jobs:
                    "minimum_memory_bytes": int(memory), "x86_64_level": int(level)}
           if name == "nixos":
               entry.update(os_family="nixos", minimum_disk_bytes=4 * 1024**3)
+          if key_types := open("ssh-key-types").read().split():
+              entry["extra_ssh_key_types"] = key_types
           json.dump(entry, sys.stdout)
           ' "${repository}" "${tag}" "${digest}" > pushed.json
           cat pushed.json
