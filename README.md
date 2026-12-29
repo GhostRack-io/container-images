@@ -149,14 +149,16 @@ must trust the packagers who have signed packages since, whose keys the
 base's keyring lacks (a pinned base is up to a month old when CI rebuilds
 it). It downloads about a gigabyte and is not part of CI.
 
-### FreeBSD check image
+### FreeBSD candidate image
 
 Check builds prepare the pinned FreeBSD 15.2 amd64 `notoolchain` OCI
 archive and verify its manifest, config and gzip layer. The structure check
 reads the FreeBSD filesystem as data. The check job uploads
 `image-freebsd-15-2` with `image.tar` and the
-[FreeBSD source notice](FREEBSD-SOURCE.md). The image is a check artifact
-pending stock catalog support for FreeBSD.
+[FreeBSD source notice](FREEBSD-SOURCE.md). The ordinary release publishes
+the identical OCI manifest by digest and dated tag, and includes the notice
+when it lists FreeBSD. The platform uses this candidate for its private
+FreeBSD canary. Customer stock catalog publication remains closed.
 
 The local build and structure check use Skopeo, curl and Python 3.11 or later.
 

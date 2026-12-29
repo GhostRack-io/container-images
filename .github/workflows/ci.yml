@@ -196,7 +196,7 @@ jobs:
           name: image-${{ steps.slug.outputs.slug }}
       - name: Push to GHCR
         id: push
-        continue-on-error: ${{ startsWith(matrix.image, 'nixos:') }}
+        continue-on-error: ${{ startsWith(matrix.image, 'nixos:') || startsWith(matrix.image, 'freebsd:') }}
         if: steps.built.outcome == 'success'
         env:
           REGISTRY_USER: ${{ github.actor }}
@@ -204,6 +204,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          rm -f pushed.json
           # A release with this number names its dated tags: they are not
           # pushed again (a later rerun of an older run would move them).
           released=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/images-${DATE}-${NUMBER}" \
@@ -212,61 +213,60 @@ jobs:
             echo "images-${DATE}-${NUMBER} is released already; start a new run" >&2
             exit 1
           fi
-          printf '%s' "$REGISTRY_TOKEN" | skopeo login ghcr.io -u "$REGISTRY_USER" --password-stdin
           name=${SELECTED%%:*}
           version=${SELECTED#*:}
           tag="${version}-${DATE}-${NUMBER}"
           repository="ghcr.io/ghostrack-io/${name}"
           dated="${repository}:${tag}"
           moving="${repository}:${version}"
-          if [[ $name == nixos ]]; then
-            tested=$(skopeo inspect --raw oci-archive:image.tar | sha256sum | cut -d' ' -f1)
-            python3 -I scripts/nixos-proof.py --proof nixos-build.json --digest "sha256:$tested"
-            skopeo copy --retry-times 3 --preserve-digests --digestfile digest oci-archive:image.tar "docker://${dated}"
-            [[ $(cat digest) == "sha256:$tested" ]]
-            for reference in "${dated}" "${repository}@sha256:$tested"; do
-              shown=$(skopeo inspect --no-creds --raw "docker://${reference}" | sha256sum | cut -d' ' -f1)
-              [[ $shown == "$tested" ]]
-            done
+          repo=$PWD
+          . scripts/lib.sh
+          row=$(select_images "$SELECTED")
+          platform=()
+          tested=
+          if [[ $name == freebsd ]]; then
+            IFS=$'\t' read -r _ _ _ _ _ pin _ <<< "$row"
+            scripts/freebsd.sh verify "$pin" image.tar
+            [[ -f ssh-key-types && ! -s ssh-key-types ]]
+            tested=$(jq -er .manifest <<< "$pin")
+            platform=(--override-os freebsd --override-arch amd64)
+          elif [[ $name == nixos ]]; then
+            tested=$(skopeo inspect --raw oci-archive:image.tar | sha256sum)
+            tested="sha256:${tested%% *}"
+            python3 -I scripts/nixos-proof.py --proof nixos-build.json --digest "$tested"
+          fi
+          printf '%s' "$REGISTRY_TOKEN" | skopeo login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          if [[ -n $tested ]]; then
+            skopeo "${platform[@]}" copy --retry-times 3 --preserve-digests --digestfile digest oci-archive:image.tar "docker://${dated}"
+            [[ $(cat digest) == "$tested" ]]
+            verify_public_image "$tested" "$dated" "${repository}@${tested}"
           else
             skopeo copy --retry-times 3 --digestfile digest oci-archive:image.tar "docker://${dated}"
           fi
-          skopeo copy --retry-times 3 --preserve-digests "docker://${dated}" "docker://${moving}"
+          skopeo "${platform[@]}" copy --retry-times 3 --preserve-digests "docker://${dated}" "docker://${moving}"
           digest=$(cat digest)
           for reference in "${dated}" "${moving}"; do
-            shown=$(skopeo inspect --format '{{.Digest}}' "docker://${reference}")
+            shown=$(skopeo "${platform[@]}" inspect --format '{{.Digest}}' "docker://${reference}")
             [[ ${shown} == "${digest}" ]] || { echo "${reference} is ${shown}, not ${digest}" >&2; exit 1; }
           done
-          repo=$PWD
-          . scripts/lib.sh
           # The reference is REPOSITORY@DIGEST, which names one image for
           # good; the dated tag is beside it.
-          select_images "$SELECTED" | python3 -c '
-          import json, sys
-          name, version, _family, init, stop, _base, display, memory, level = sys.stdin.read().rstrip("\n").split("\t")
-          repository, tag, digest = sys.argv[1:4]
-          entry = {"name": name, "version": version, "display_name": display,
-                   "reference": f"{repository}@{digest}", "digest": digest, "tag": tag,
-                   "init": init, "stop_signal": int(stop), "ssh_user": "root",
-                   "minimum_memory_bytes": int(memory), "x86_64_level": int(level)}
-          if name == "nixos":
-              entry.update(os_family="nixos", minimum_disk_bytes=4 * 1024**3)
-          if key_types := open("ssh-key-types").read().split():
-              entry["extra_ssh_key_types"] = key_types
-          json.dump(entry, sys.stdout)
-          ' "${repository}" "${tag}" "${digest}" > pushed.json
-          cat pushed.json
+          entry=$(stock_release_entry "$row" "$repository" "$tag" "$digest")
           skopeo logout ghcr.io
+          printf '%s\n' "$entry" | tee pushed.json
       # Its build failed: the latest release's entry, its digest tagged
       # again as this release's, or nothing when no release has the image.
       - name: Carry the latest release's image
-        if: steps.built.outcome != 'success' && !startsWith(matrix.image, 'nixos:')
+        id: carry
+        if: (!startsWith(matrix.image, 'nixos:') && steps.built.outcome != 'success') || (startsWith(matrix.image, 'freebsd:') && steps.push.outcome != 'success')
+        continue-on-error: ${{ startsWith(matrix.image, 'freebsd:') }}
         env:
           REGISTRY_USER: ${{ github.actor }}
           REGISTRY_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          rm -f pushed.json
           released=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/images-${DATE}-${NUMBER}" \
             --jq "[.[] | select(.ref == \"refs/tags/images-${DATE}-${NUMBER}\")] | length")
           if [[ ${released} != 0 ]]; then
@@ -274,35 +274,56 @@ jobs:
             exit 1
           fi
           latest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
-          gh release download "${latest}" --repo "$GITHUB_REPOSITORY" --pattern images.json --output latest.json
           name=${SELECTED%%:*}
           version=${SELECTED#*:}
           tag="${version}-${DATE}-${NUMBER}"
-          python3 - "${name}" "${version}" "${tag}" "${latest}" <<'EOF'
+          entry=$(gh release download "${latest}" --repo "$GITHUB_REPOSITORY" --pattern images.json --output - | python3 -I -c '
           import json, sys
           name, version, tag, latest = sys.argv[1:5]
-          entry = next((e for e in json.load(open("latest.json"))["images"]
+          entry = next((e for e in json.load(sys.stdin)["images"]
                         if e["name"] == name and e["version"] == version), None)
-          if entry is None:
-              print(f"{name}:{version} is in no release yet: left out")
-              sys.exit(0)
-          entry.update(tag=tag, carried_from=latest)
-          json.dump(entry, open("pushed.json", "w"))
-          EOF
-          [[ -f pushed.json ]] || exit 0
-          reference=$(python3 -c 'import json; print(json.load(open("pushed.json"))["reference"])')
+          if entry is not None:
+              entry.update(tag=tag, carried_from=latest)
+              json.dump(entry, sys.stdout)
+          ' "$name" "$version" "$tag" "$latest")
+          if [[ -z $entry ]]; then
+            echo "$SELECTED is in no release yet: left out"
+            exit 0
+          fi
+          reference=$(jq -er .reference <<< "$entry")
           digest=${reference#*@}
           repository="ghcr.io/ghostrack-io/${name}"
-          [[ ${reference} == "${repository}@sha256:"* ]] || { echo "${reference} is not in ${repository}" >&2; exit 1; }
+          [[ $reference == "${repository}@${digest}" && $digest =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "${reference} is not pinned in ${repository}" >&2; exit 1;
+          }
+          dated="${repository}:${tag}"
+          repo=$PWD
+          . scripts/lib.sh
+          platform=()
+          if [[ $name == freebsd ]]; then
+            row=$(select_images "$SELECTED")
+            IFS=$'\t' read -r _ _ _ _ _ pin _ <<< "$row"
+            [[ $digest == "$(jq -er .manifest <<< "$pin")" ]] || { echo "unqualified FreeBSD pin" >&2; exit 1; }
+            expected=$(stock_release_entry "$row" "$repository" "$tag" "$digest")
+            jq -e --argjson expected "$expected" 'del(.carried_from) == $expected' <<< "$entry" >/dev/null
+            platform=(--override-os freebsd --override-arch amd64)
+            verify_public_image "$digest" "$reference"
+            skopeo "${platform[@]}" inspect --no-creds --config "docker://${reference}" |
+              jq -e '.os == "freebsd" and .architecture == "amd64"' >/dev/null
+          fi
           printf '%s' "$REGISTRY_TOKEN" | skopeo login ghcr.io -u "$REGISTRY_USER" --password-stdin
-          skopeo copy --retry-times 3 --preserve-digests "docker://${reference}" "docker://${repository}:${tag}"
-          shown=$(skopeo inspect --format '{{.Digest}}' "docker://${repository}:${tag}")
-          [[ ${shown} == "${digest}" ]] || { echo "${repository}:${tag} is ${shown}, not ${digest}" >&2; exit 1; }
-          cat pushed.json
+          skopeo "${platform[@]}" copy --retry-times 3 --preserve-digests "docker://${reference}" "docker://${dated}"
+          if [[ $name == freebsd ]]; then
+            verify_public_image "$digest" "$dated" "$reference"
+          else
+            shown=$(skopeo inspect --format '{{.Digest}}' "docker://${dated}")
+            [[ ${shown} == "${digest}" ]] || { echo "${dated} is ${shown}, not ${digest}" >&2; exit 1; }
+          fi
           skopeo logout ghcr.io
+          printf '%s\n' "$entry" | tee pushed.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: (steps.push.outcome == 'success' || !startsWith(matrix.image, 'nixos:')) && hashFiles('pushed.json') != ''
-        continue-on-error: ${{ startsWith(matrix.image, 'nixos:') }}
+        if: (steps.push.outcome == 'success' || steps.carry.outcome == 'success') && hashFiles('pushed.json') != ''
+        continue-on-error: ${{ startsWith(matrix.image, 'nixos:') || startsWith(matrix.image, 'freebsd:') }}
         with:
           name: pushed-${{ steps.slug.outputs.slug }}
           path: |
@@ -315,7 +336,7 @@ jobs:
   # images.json of a publish run, for the builder legs and the release.
   images:
     needs: [prepare, publish]
-    # Collect pushed and carried entries. The NixOS push is optional.
+    # Collect pushed and carried entries. NixOS and FreeBSD are optional.
     if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.publish == 'true' && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
@@ -350,8 +371,8 @@ jobs:
                   images.append(pushed[(name, version)])
               else:
                   print(f"{name}:{version} is in no release yet and failed: left out")
-          if not any(image["name"] != "nixos" and "carried_from" not in image for image in images):
-              sys.exit("no ordinary image was built: nothing to release")
+          if not any(image["name"] not in ("nixos", "freebsd") and "carried_from" not in image for image in images):
+              sys.exit("no ordinary Linux image was built: nothing to release")
           carried = [i["name"] + ":" + i["version"] + " (from " + i["carried_from"] + ")" for i in images if "carried_from" in i]
           json.dump({"images": images}, open("images.json", "w"), indent=2)
           open("carried.txt", "w").write(", ".join(carried))
@@ -369,6 +390,7 @@ jobs:
             images.json
             carried.txt
             nixos-lock.json
+            FREEBSD-SOURCE.md
           retention-days: 1
           if-no-files-found: error
           overwrite: true
@@ -666,7 +688,12 @@ jobs:
           else
             notes+=" Builder images: none${refused}."
           fi
-          gh release create "$tag" images.json --draft --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          assets=(images.json)
+          if jq -e '.images | any(.name == "freebsd")' images.json >/dev/null; then
+            [[ -s FREEBSD-SOURCE.md ]]
+            assets+=(FREEBSD-SOURCE.md)
+          fi
+          gh release create "$tag" "${assets[@]}" --draft --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Images ${DATE} #${NUMBER}" --notes "${notes}"
           id=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
             --jq ".[] | select(.draft and .tag_name == \"${tag}\") | .id")

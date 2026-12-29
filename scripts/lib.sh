@@ -68,13 +68,54 @@ for image in images:
 PYTHON
 }
 
-# release_images_tsv INCLUDE_NIXOS: images supported by the release importer.
-# INCLUDE_NIXOS is true for the Linux boot tests and follows NIXOS_RELEASE for
-# publishing. The Docker Hub updater only uses registry bases.
+# release_images_tsv INCLUDE_NIXOS: image candidates for the stock release.
 release_images_tsv() {
-    images_tsv | awk -F '\t' -v nixos="$1" '
-        ($4 == "systemd" || $4 == "openrc") && ($3 != "nixos" || nixos == "true")
-    '
+    images_tsv | awk -F '\t' -v nixos="$1" '$3 != "nixos" || nixos == "true"'
+}
+
+# linux_images_tsv INCLUDE_NIXOS: the stock fixture boots Linux guests; the
+# Docker Hub updater uses only Linux registry bases and excludes NixOS too.
+linux_images_tsv() {
+    release_images_tsv "$1" | awk -F '\t' '$3 != "freebsd"'
+}
+
+# stock_release_entry TSV REPOSITORY TAG DIGEST: the published stock metadata.
+stock_release_entry() {
+    python3 -I -c '
+import json, sys
+row, repository, tag, digest = sys.argv[1:]
+name, version, family, init, stop, _base, display, memory, level = row.split("\t")
+entry = {"name": name, "version": version, "display_name": display,
+         "reference": f"{repository}@{digest}", "digest": digest, "tag": tag,
+         "init": init, "ssh_user": "root", "minimum_memory_bytes": int(memory),
+         "x86_64_level": int(level)}
+if family == "freebsd":
+    entry.update(os_family="freebsd", minimum_disk_bytes=2 * 1024**3)
+else:
+    entry["stop_signal"] = int(stop)
+    if family == "nixos":
+        entry.update(os_family="nixos", minimum_disk_bytes=4 * 1024**3)
+    with open("ssh-key-types") as source:
+        if key_types := source.read().split():
+            entry["extra_ssh_key_types"] = key_types
+json.dump(entry, sys.stdout)
+' "$@"
+}
+
+# verify_public_image DIGEST REFERENCE...: check the exact manifest even
+# when the registry's default platform differs from the selected platform.
+# The caller sets the optional Skopeo flags in platform.
+verify_public_image() {
+    local digest=$1 reference shown
+    shift
+    for reference in "$@"; do
+        # shellcheck disable=SC2154 # the sourcing script sets platform
+        shown=$(skopeo "${platform[@]}" inspect --no-creds --raw "docker://${reference}" | sha256sum) || return
+        [[ "sha256:${shown%% *}" == "$digest" ]] || {
+            echo "$reference does not anonymously serve $digest" >&2
+            return 1
+        }
+    done
 }
 
 # has_linux_images reads selected TSV lines on standard input.

@@ -46,7 +46,7 @@ print(max(tags, key=lambda t: tuple(map(int, t.split(".")))))'
 }
 
 changes=()
-selected=$(release_images_tsv false)
+selected=$(linux_images_tsv false)
 while IFS=$'\t' read -r -u 3 name version family _init _stop base display_name _memory _level; do
     reference=${base%@*}
     path=${reference#docker.io/}

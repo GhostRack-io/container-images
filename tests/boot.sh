@@ -62,7 +62,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n ${kernel_dir} ]] || usage
 if [[ $# == 0 ]]; then
-    selected=$(release_images_tsv true)
+    selected=$(linux_images_tsv true)
 else
     selected=$(select_images "$@")
     if awk -F '\t' '$3 == "freebsd" { found=1 } END { exit !found }' <<< "${selected}"; then
