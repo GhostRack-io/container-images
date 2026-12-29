@@ -201,7 +201,8 @@ if [ -z "${GHOSTRACK_NETWORK_SHOWN:-}" ]; then
                 detail("Shared IP", row["Shared IP"])
                 detail("Forwards", row["Forwards"])
                 detail("Outgoing ports", row["Outgoing ports"])
-                detail("Network", row["Network"])
+                if (sub(/^IPv6 /, "", row["Network"])) detail("IPv6", row["Network"])
+                else detail("Network", row["Network"])
             }
         '
         printf '\n'
