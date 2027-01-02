@@ -45,7 +45,7 @@ make_disk() {
 }
 
 # boot_machine PID_VAR PORT_VAR CASE_DIR KERNEL_DIR DISK FORMAT CPU MEMORY_MIB
-#              SMP TIMEOUT HOSTNAME STOP_SIGNAL PUBLIC_KEY_FILE QEMU_OUTPUT [PROFILE]
+#              SMP TIMEOUT HOSTNAME STOP_SIGNAL PUBLIC_KEY_FILE QEMU_OUTPUT [PROFILE [SSH_USER]]
 # Starts QEMU in the background, ended after TIMEOUT seconds, and sets the
 # caller's variables PID_VAR and PORT_VAR to its process and to the local
 # port forwarded to the guest's port 22.
@@ -54,24 +54,25 @@ make_disk() {
 #   DISK FORMAT  the root disk and its QEMU format (raw, qcow2)
 #   CPU          a QEMU CPU model (cpu_model), with every feature enforced
 #   HOSTNAME     the guest's host name; STOP_SIGNAL the init's stop signal
-#   PUBLIC_KEY_FILE  the key root's authorized_keys gets
+#   PUBLIC_KEY_FILE  the key SSH_USER's authorized_keys gets
 #   QEMU_OUTPUT  "log" for CASE_DIR/qemu.log, "inherit" for the caller's output
 #   PROFILE      "systemd" or "openrc" for stock disks that pass discard
+#   SSH_USER     the image's SSH user (root without it)
 # The config goes out under the fw_cfg names of current and older kernels.
 boot_machine() {
     local bm_pid_var=$1 bm_port_var=$2 bm_case_dir=$3 bm_kernel_dir=$4 bm_disk=$5 bm_format=$6 bm_cpu=$7 bm_memory=$8
     local bm_smp=$9 bm_timeout=${10} bm_hostname=${11} bm_stop_signal=${12} bm_public_key_file=${13} bm_output=${14}
-    local bm_profile=${15:-} bm_discard='' bm_port bm_cmdline
+    local bm_profile=${15:-} bm_ssh_user=${16:-root} bm_discard='' bm_port bm_cmdline
     if [[ ${bm_profile} == systemd || ${bm_profile} == openrc ]]; then
         bm_discard=,discard=unmap
     fi
     bm_port=$(free_port)
-    python3 -I - "${bm_stop_signal}" "${bm_public_key_file}" "${bm_profile}" > "${bm_case_dir}/config.json" << 'PYTHON'
+    python3 -I - "${bm_stop_signal}" "${bm_public_key_file}" "${bm_profile}" "${bm_ssh_user}" > "${bm_case_dir}/config.json" << 'PYTHON'
 import json, sys
 key = open(sys.argv[2]).read().rstrip("\n")
 config = {"version": 3, "argv": ["/sbin/init"], "init_system": True,
           "stop_signal": int(sys.argv[1]),
-          "authorized_keys": {"user": "root", "keys": [key]}}
+          "authorized_keys": {"user": sys.argv[4], "keys": [key]}}
 if sys.argv[3] == "systemd":
     config["env"] = ["container="]
 print(json.dumps(config))

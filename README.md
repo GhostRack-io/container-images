@@ -14,6 +14,7 @@ version 3, `init_system`). They are published on GHCR as
 |---|---|---|---|---|---|
 | Debian 13 | `debian:13` | systemd | 37 (`SIGRTMIN+3`) | 256 MiB | 1 |
 | Debian 12 | `debian:12` | systemd | 37 (`SIGRTMIN+3`) | 256 MiB | 1 |
+| Backup storage (Debian 13) | `backup-storage:13` | systemd | 37 (`SIGRTMIN+3`) | 256 MiB | 1 |
 | Ubuntu 26.04 | `ubuntu:26.04` | systemd | 37 (`SIGRTMIN+3`) | 256 MiB | 1 |
 | Ubuntu 24.04 | `ubuntu:24.04` | systemd | 37 (`SIGRTMIN+3`) | 256 MiB | 1 |
 | Ubuntu 22.04 | `ubuntu:22.04` | systemd | 37 (`SIGRTMIN+3`) | 256 MiB | 1 |
@@ -41,7 +42,7 @@ images on Docker Hub, pinned by digest. Each image's command is
 signal on which that init shuts down cleanly (the kernel delivers no other
 to it). Labels: `org.opencontainers.image.source`, `.title`, `.version`,
 `.revision`, `io.ghostrack.init-system` (`systemd` or `openrc`),
-`io.ghostrack.ssh-user` (`root`), `io.ghostrack.minimum-memory-bytes`
+`io.ghostrack.ssh-user` (`root`, or the backup storage image's user), `io.ghostrack.minimum-memory-bytes`
 and `io.ghostrack.x86-64-level`.
 
 An instance of an image needs at least its minimum memory: below it the
@@ -94,6 +95,24 @@ directories are created by tmpfiles after early mounts, so the platform's
 `/run` seeding does not trigger a nonempty mountpoint warning. Structure
 and boot checks guard against shipping build-time lock state.
 
+### Backup storage
+
+`backup-storage` is a variant of the Debian image, on the same base and by
+the same Containerfile (`VARIANT`, `images/debian/backup-storage/`), for
+the platform's rental template of that name. It is not offered as a stock
+image on its own (`template_only`).
+
+- **The login.** The platform's keys go to the user `ghostrack-backup`
+  (UID and GID 1000), which has SFTP only, in a chroot at `/srv/backup`.
+  It starts in `/ghostrack` and can write only there. There is no shell,
+  command, terminal or forwarding for it, and root has no key.
+- **The host key.** sshd has one, the Ed25519 key in
+  `/var/lib/ghostrack-backup`. `ghostrack-backup-host-key.service` puts it
+  there at the first boot: the key `/etc/ssh` holds, which the platform can
+  write at creation or the instance has made, otherwise a new one.
+- **What to keep.** A redeploy that keeps `/srv/backup` and
+  `/var/lib/ghostrack-backup` keeps the files and the host key.
+
 ## Building and testing
 
 ```sh
@@ -102,6 +121,7 @@ tests/structure.sh [NAME[:VERSION]...]     # checks the built images without boo
 tests/boot.sh --kernel DIR [NAME[:VERSION]...]
 tests/arch-stale-base.sh                   # Arch Linux from an old base
 python3 -I tests/builders_release.py       # the builder images' release script
+python3 -I tests/image_fields.py           # the optional fields of images.toml
 tests/builders-kernel.sh                   # the builder kernel's signature checks
 ```
 
@@ -114,7 +134,9 @@ random seed, pacman keyring or password hash, that the SSH policy is in force
 units, the services enabled at boot, the init at `/sbin/init`, the
 packages above, that its C library and init need the x86-64 level
 `images.toml` gives (their `x86 ISA needed` notes, read with `readelf`),
-and the image's labels, command and stop signal.
+and the image's labels, command and stop signal. Of the backup storage
+image it also checks the SFTP login and its limits, over the loopback of
+the container, and that the host key is kept.
 
 `tests/boot.sh` boots each Linux image as a container machine under QEMU with
 KVM, with a kernel-linux release's `bzImage` and `initramfs.cpio.zst` in
@@ -140,7 +162,10 @@ reports how many package updates are pending (a count, not a failure:
 mirrors publish at any hour), and starts the service of every active systemd timer, each of which must
 succeed with the system still `running`. It reports each image's boot
 time to `running`, `MemAvailable` at its minimum memory and its
-gzip-compressed size. It needs podman, `qemu-system-x86_64`, `/dev/kvm`,
+gzip-compressed size. The backup storage image's disks get a login for root
+for these checks. Its first instance is given a host key, which must stay
+after `/etc/ssh` has lost it, and its own user must have SFTP in
+`/ghostrack` only. CI boots this image too. It needs podman, `qemu-system-x86_64`, `/dev/kvm`,
 `mkfs.ext4`, `ssh` and network access.
 
 `tests/arch-stale-base.sh` builds the Arch Linux image from the official
@@ -203,7 +228,9 @@ stock.
 Each entry of `images.json` has the image's `name`, `version`,
 `display_name`, `reference`, `digest`, `tag` (the dated tag, such as
 `13-20261019-1`), `init`, `stop_signal`, `ssh_user`,
-`minimum_memory_bytes` and `x86_64_level`. The `reference` is
+`minimum_memory_bytes` and `x86_64_level`, and where they apply
+`os_family` and `template_only` (an image that only a rental template
+offers). The `reference` is
 `ghcr.io/ghostrack-io/<name>@sha256:<hex>`, repository and digest
 without a tag, which names one image for good. An image whose sshd takes
 SSH key types that only some images take, as the tests read them from its
@@ -217,7 +244,7 @@ when one moved.
 For the maintainer:
 
 - A package GHCR creates on a workflow's first push may start private.
-  Set each package (`debian`, `ubuntu`, `alpine`, `archlinux`, `rockylinux`,
+  Set each package (`debian`, `backup-storage`, `ubuntu`, `alpine`, `archlinux`, `rockylinux`,
   `almalinux`) public once, in its package settings; the images are meant
   to be pulled without credentials.
 - GitHub turns a public repository's scheduled workflows off after 60

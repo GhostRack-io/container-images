@@ -17,7 +17,7 @@ if has_linux_images <<< "${selected}"; then
 fi
 revision=$(git -C "${repo}" rev-parse HEAD 2> /dev/null || echo unknown)
 
-while IFS=$'\t' read -r -u 3 name version family _init _stop base display_name memory level; do
+while IFS=$'\t' read -r -u 3 name version family _init _stop base display_name memory level ssh_user template_only _os_family; do
     tag=$(image_tag "${name}" "${version}")
     echo "build.sh: ${tag} from ${base}"
     if [[ ${family} == freebsd ]]; then
@@ -34,6 +34,10 @@ while IFS=$'\t' read -r -u 3 name version family _init _stop base display_name m
         podman tag "$config_id" "$tag"
         continue
     fi
+    variant=()
+    if [[ ${template_only} == true ]]; then
+        variant=(--build-arg "VARIANT=${name}" --build-arg "SSH_USER=${ssh_user}")
+    fi
     podman build \
         --platform linux/amd64 \
         --squash \
@@ -44,6 +48,7 @@ while IFS=$'\t' read -r -u 3 name version family _init _stop base display_name m
         --build-arg "REVISION=${revision}" \
         --build-arg "MINIMUM_MEMORY_BYTES=${memory}" \
         --build-arg "X86_64_LEVEL=${level}" \
+        "${variant[@]}" \
         --tag "${tag}" \
         "${repo}"
 done 3<<< "${selected}"

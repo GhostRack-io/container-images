@@ -4,8 +4,10 @@
 
 # images_tsv: one line per image of images.toml, checked, in its order:
 # name, version, family, init, stop signal, source, display name, minimum
-# memory in bytes, x86-64 level, separated by tabs. The source is a base image
-# or flake URL, or a JSON archive pin for FreeBSD (whose stop signal is null).
+# memory in bytes, x86-64 level, SSH user, whether only a template offers it
+# (true or false), OS family (- when the entry names none), separated by tabs.
+# The source is a base image or flake URL, or a JSON archive pin for FreeBSD
+# (whose stop signal is null).
 images_tsv() {
     # shellcheck disable=SC2154 # the sourcing script sets repo
     python3 - "${repo}/images.toml" << 'PYTHON'
@@ -13,6 +15,7 @@ import json, re, sys, tomllib
 
 FIELDS = ["name", "version", "family", "init", "stop_signal", "base", "display_name",
           "minimum_memory_bytes", "x86_64_level"]
+OPTIONAL = {"ssh_user": "root", "template_only": False, "os_family": "-"}
 MIB = 1048576
 INITS = {"systemd": ("debian", "ubuntu", "rhel", "arch", "nixos"),
          "openrc": ("alpine",), "rc": ("freebsd",)}
@@ -28,6 +31,9 @@ if not images:
 seen = set()
 for image in images:
     family = image.get("family")
+    optional = {field: image.pop(field) for field in OPTIONAL if field in image}
+    if optional and family in ("nixos", "freebsd"):
+        die(f"{family} takes no {sorted(optional)}")
     if family == "freebsd" and set(image) == set(FIELDS) - {"base", "stop_signal"} | {"archive", "stock_digest"}:
         archive = image.pop("archive")
         if not isinstance(archive, dict) or set(archive) != {"url", "sha256", "manifest"} or \
@@ -49,7 +55,7 @@ for image in images:
     elif set(image) != set(FIELDS) or family in ("nixos", "freebsd"):
         die(f"unexpected image fields {sorted(image)}")
     key = f"{image['name']}:{image['version']}"
-    if not re.fullmatch(r"[a-z0-9]+", image["name"]) or not re.fullmatch(r"[0-9][0-9.]*|edge|rolling", image["version"]):
+    if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", image["name"]) or not re.fullmatch(r"[0-9][0-9.]*|edge|rolling", image["version"]):
         die(f"{key}: the name or the version is not a plain tag")
     if key in seen:
         die(f"{key} is listed twice")
@@ -68,7 +74,14 @@ for image in images:
     level = image["x86_64_level"]
     if type(level) is not int or level not in (1, 2, 3, 4):
         die(f"{key}: x86_64_level is not 1, 2, 3 or 4")
-    print("\t".join("null" if image[field] is None else str(image[field]) for field in FIELDS))
+    for field, pattern in (("ssh_user", r"[a-z_][a-z0-9_-]{0,31}"), ("os_family", r"[a-z0-9]+")):
+        if field in optional and not (isinstance(optional[field], str) and re.fullmatch(pattern, optional[field])):
+            die(f"{key}: {field} is not a plain name")
+    if type(optional.get("template_only", False)) is not bool:
+        die(f"{key}: template_only is not true or false")
+    image.update(OPTIONAL | optional)
+    image["template_only"] = str(image["template_only"]).lower()
+    print("\t".join("null" if image[field] is None else str(image[field]) for field in [*FIELDS, *OPTIONAL]))
 PYTHON
 }
 
@@ -88,10 +101,10 @@ stock_release_entry() {
     python3 -I -c '
 import json, sys
 row, repository, tag, digest = sys.argv[1:]
-name, version, family, init, stop, _base, display, memory, level = row.split("\t")
+name, version, family, init, stop, _base, display, memory, level, ssh_user, template_only, os_family = row.split("\t")
 entry = {"name": name, "version": version, "display_name": display,
          "reference": f"{repository}@{digest}", "digest": digest, "tag": tag,
-         "init": init, "ssh_user": "root", "minimum_memory_bytes": int(memory),
+         "init": init, "ssh_user": ssh_user, "minimum_memory_bytes": int(memory),
          "x86_64_level": int(level)}
 if family == "freebsd":
     entry.update(os_family="freebsd", minimum_disk_bytes=2 * 1024**3)
@@ -102,6 +115,10 @@ else:
     with open("ssh-key-types") as source:
         if key_types := source.read().split():
             entry["extra_ssh_key_types"] = key_types
+if os_family != "-":
+    entry["os_family"] = os_family
+if template_only == "true":
+    entry["template_only"] = True
 json.dump(entry, sys.stdout)
 ' "$@"
 }

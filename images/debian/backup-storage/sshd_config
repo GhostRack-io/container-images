@@ -1,0 +1,13 @@
+
+# GhostRack backup storage: the only host key is the one kept across
+# redeploys, and the backup user gets SFTP in its chroot and nothing else.
+HostKey /var/lib/ghostrack-backup/ssh_host_ed25519_key
+
+Match User ghostrack-backup
+    ChrootDirectory /srv/backup
+    ForceCommand internal-sftp -d /ghostrack
+    DisableForwarding yes
+    PermitTTY no
+    PermitUserRC no
+    PermitTunnel no
+    X11Forwarding no

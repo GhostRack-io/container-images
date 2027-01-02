@@ -65,13 +65,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Lint the scripts
-        run: shellcheck -x scripts/*.sh tests/*.sh common/*.sh images/alpine/*.sh builders/*.sh
+        run: shellcheck -x scripts/*.sh tests/*.sh common/*.sh images/*/*.sh images/debian/*/*.sh builders/*.sh
       - name: Test the builder release scripts
         run: |
           python3 -I tests/builders_release.py
           python3 -I tests/nixos_release.py
           python3 -I tests/freebsd_stock.py
           python3 -I tests/ssh_key_types.py
+          python3 -I tests/image_fields.py
           tests/builders-kernel.sh
       - name: List the images
         id: list
@@ -146,6 +147,20 @@ jobs:
       - name: Boot the NixOS image through the stock fixture
         if: startsWith(matrix.image, 'nixos:')
         run: tests/boot.sh --kernel "$NIXOS_ARTIFACT_DIR/nixos-kernel" "$SELECTED"
+      # A canary of this image has no shell to run the checks inside it, so
+      # they run here, with its host key kept over a reboot.
+      - name: Boot the backup storage image
+        if: startsWith(matrix.image, 'backup-storage:')
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            podman qemu-system-x86 e2fsprogs jq zstd
+          builders/runner.sh kvm
+          builders/kernel.sh fetch "$RUNNER_TEMP/kernel-download"
+          kernel=$(builders/kernel.sh verify "$RUNNER_TEMP/kernel-download/manifest.json" \
+            "$RUNNER_TEMP/kernel-download/kernel.tar.gz" builders/release-public-key.pem \
+            https://apps.ghostrack.io/kernel/releases/ "$RUNNER_TEMP/kernel-download")
+          tests/boot.sh --kernel "$kernel" "$SELECTED"
       - name: Save the tested image
         id: save
         if: needs.prepare.outputs.publish == 'true' || startsWith(matrix.image, 'freebsd:')

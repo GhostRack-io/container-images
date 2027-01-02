@@ -1,0 +1,13 @@
+[Unit]
+Description=Keep this backup storage's SSH host key across redeploys
+Documentation=https://github.com/ghostrack-io/container-images
+After=ghostrack-ssh-host-keys.service
+Before=ssh.service sshd.service ssh.socket
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ghostrack-backup-host-key
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target ssh.service

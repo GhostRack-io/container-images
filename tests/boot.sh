@@ -7,7 +7,10 @@
 # timers run, the network and DNS are the ones the platform's init set up,
 # each instance makes its own host keys, machine ID and (Arch) pacman
 # keyring and keeps them, and a poweroff inside ends the machine with a
-# poweroff report.
+# poweroff report. An image whose SSH user is not root (backup storage)
+# is checked through a second login for root, which the test writes on its
+# disks, and its own user's login must give SFTP in its chroot only, with
+# the host key given at creation, also after /etc/ssh lost it.
 #
 #   tests/boot.sh --kernel DIR [NAME[:VERSION]...]   (every Linux image without names)
 #
@@ -127,6 +130,47 @@ instance_ssh() {
     ssh_run "${work}/key" "${port}" /dev/null "$@"
 }
 
+# own_user_disk DISK [HOST_KEY]: prepares the disk of an image whose SSH
+# user is not root: root takes the test's key too, and HOST_KEY is the host
+# key the platform gives at creation.
+own_user_disk() {
+    local commands
+    commands=$(printf '%s\n' 'mkdir /root/.ssh' "write ${work}/key.pub /root/.ssh/authorized_keys" \
+        'set_inode_field /root/.ssh mode 040700' 'set_inode_field /root/.ssh/authorized_keys mode 0100600')
+    if [[ -n ${2:-} ]]; then
+        commands+=$(printf '\n%s' "write $2 /etc/ssh/ssh_host_ed25519_key" "write $2.pub /etc/ssh/ssh_host_ed25519_key.pub" \
+            'set_inode_field /etc/ssh/ssh_host_ed25519_key mode 0100600')
+    fi
+    debugfs -w -f - "$1" <<< "${commands}" > /dev/null 2>&1
+}
+
+# check_own_user CASE: the login of the image's SSH user in the running
+# instance, held to the host key given to the first one.
+check_own_user() {
+    local name=$1 known_hosts=${case_dir}/known_hosts answer options last
+    case ${name} in
+        *-b) : > "${known_hosts}" ;;
+        *) echo "instance $(cut -d' ' -f1,2 "${work}/host-key.pub")" > "${known_hosts}" ;;
+    esac
+    options=(-i "${work}/key" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o LogLevel=ERROR
+        -o HostKeyAlias=instance -o "UserKnownHostsFile=${known_hosts}" -o StrictHostKeyChecking=accept-new)
+    echo "${name}" > "${case_dir}/put"
+    # The first boot leaves a file, which the second finds.
+    last="rename object kept"
+    [[ ${name} != *-again ]] || last="get kept ${case_dir}/kept"
+    printf '%s\n' pwd "put ${case_dir}/put object" "get object ${case_dir}/got" "${last}" > "${case_dir}/batch"
+    answer=$(timeout 60 sftp -q "${options[@]}" -P "${port}" -b "${case_dir}/batch" "${ssh_user}@127.0.0.1" 2>&1) \
+        || fail "${name}: SFTP as ${ssh_user} does not work: ${answer}"
+    [[ ${answer} == *"Remote working directory: /ghostrack"* ]] || fail "${name}: SFTP does not start in /ghostrack: ${answer}"
+    cmp -s "${case_dir}/put" "${case_dir}/got" || fail "${name}: SFTP does not give back the file it took"
+    [[ ${name} != *-again || -s ${case_dir}/kept ]] || fail "${name}: the file of the first boot is gone"
+    echo "put ${case_dir}/put /outside" > "${case_dir}/batch"
+    ! timeout 60 sftp -q "${options[@]}" -P "${port}" -b "${case_dir}/batch" "${ssh_user}@127.0.0.1" > /dev/null 2>&1 \
+        || fail "${name}: SFTP writes outside /ghostrack"
+    answer=$(timeout 60 ssh "${options[@]}" -p "${port}" "${ssh_user}@127.0.0.1" 'echo shell' < /dev/null 2>&1) || true
+    [[ ${answer} == "This service allows sftp connections only." ]] || fail "${name}: ${ssh_user} runs a command: ${answer}"
+}
+
 # The checks inside an instance, as POSIX sh; the arguments: the init
 # system, then "mirrors" to reach the package mirrors, count the pending
 # updates and start the service of every timer. Lines of KEY VALUE.
@@ -209,7 +253,9 @@ echo "hostname $(cat /proc/sys/kernel/hostname)"
 echo "eth0 $(ip -4 -o addr show dev eth0 | awk "{ print \$4 }" | tr "\n" " ")"
 echo "route $(ip -4 route show default | tr "\n" " ")"
 echo "dns $(grep "^nameserver" /etc/resolv.conf | awk "{ print \$2 }" | tr "\n" " ")"
-echo "hostkey $(ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub | awk "{ print \$2 }")"
+host_key=/var/lib/ghostrack-backup/ssh_host_ed25519_key.pub
+[ -e "${host_key}" ] || host_key=/etc/ssh/ssh_host_ed25519_key.pub
+echo "hostkey $(ssh-keygen -l -f "${host_key}" | awk "{ print \$2 }")"
 echo "machine_id $(cat /etc/machine-id 2> /dev/null)"
 if command -v pacman-key > /dev/null; then
     echo "pacman_secret $(gpg --homedir /etc/pacman.d/gnupg --list-secret-keys --with-colons 2> /dev/null | awk -F: "/^fpr/ { print \$10; exit }")"
@@ -273,7 +319,7 @@ boot_instance() {
     case_dir=${work}/${name}
     mkdir -p "${case_dir}"
     boot_machine qemu_pid port "${case_dir}" "${kernel_dir}" "${disk}" raw "${cpu}" "${memory}" 1 \
-        "${machine_timeout}" "${hostname}" "${stop_signal}" "${work}/key.pub" inherit "${init}"
+        "${machine_timeout}" "${hostname}" "${stop_signal}" "${work}/key.pub" inherit "${init}" "${ssh_user}"
     local waited=0 up=
     while [[ ${waited} -lt $((ssh_wait_seconds * 2)) ]]; do
         kill -0 "${qemu_pid}" 2> /dev/null || break
@@ -301,6 +347,11 @@ boot_instance() {
         || fail "${name}: interactive SSH did not show CPU and OS"
     [[ $(instance_ssh 'printf login-check') == login-check ]] \
         || fail "${name}: a noninteractive SSH command printed login output"
+    if [[ ${ssh_user} != root ]]; then
+        check_own_user "${name}"
+        # A redeploy replaces /etc/ssh: the next boot has the kept key alone.
+        instance_ssh 'rm /etc/ssh/ssh_host_*' || fail "${name}: the host keys in /etc/ssh could not be removed"
+    fi
     # The instance powers itself off; the session may end before it answers.
     instance_ssh timeout 20 poweroff > /dev/null 2>&1 || true
     waited=0
@@ -394,7 +445,7 @@ show_logs() {
 }
 
 summary=()
-while IFS=$'\t' read -r -u 3 name version family init stop_signal _base display_name memory level; do
+while IFS=$'\t' read -r -u 3 name version family init stop_signal _base display_name memory level ssh_user _template_only _os_family; do
     image=$(image_tag "${name}" "${version}")
     memory_mib=$((memory / 1048576))
     image_failures=0
@@ -413,6 +464,13 @@ while IFS=$'\t' read -r -u 3 name version family init stop_signal _base display_
         command -v debugfs > /dev/null || die "debugfs is not installed"
         printf 'mkdir /etc/pacman.d/gnupg\nmkdir /etc/pacman.d/gnupg/private-keys-v1.d\nwrite /dev/null /etc/pacman.d/gnupg/pubring.kbx\n' \
             | debugfs -w -f - "${work}/${slug}-b.img" > /dev/null
+    fi
+
+    if [[ ${ssh_user} != root ]]; then
+        command -v debugfs > /dev/null || die "debugfs is not installed"
+        ssh-keygen -q -t ed25519 -N '' -C given -f "${work}/host-key"
+        own_user_disk "${work}/${slug}-a.img" "${work}/host-key"
+        own_user_disk "${work}/${slug}-b.img"
     fi
 
     # A first instance, a second one from a fresh disk on the oldest CPU

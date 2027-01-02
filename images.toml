@@ -24,6 +24,14 @@
 #                 built for, which the host's CPU must have: 1 (baseline),
 #                 2 (x86-64-v2: SSE4.2, POPCNT) or 3 (x86-64-v3: AVX2, BMI2,
 #                 FMA, MOVBE); the image's init dies on a CPU without it
+#
+# Optional, for an image built from a Containerfile:
+#
+#   ssh_user      the user the platform's SSH keys log in as; root without it
+#   template_only true for an image that only a rental template offers, not
+#                 the list of stock images. It is a variant of its family's
+#                 image, built by images/<family>/<name>/setup.sh
+#   os_family     the distribution, where the name does not say it
 
 [[image]]
 name = "debian"
@@ -46,6 +54,20 @@ stop_signal = 37
 base = "docker.io/library/debian:12@sha256:268fb24c39bca92d326dd83ea3abebe4a3f7751c804ffef23bb6d857dd343ff8"
 minimum_memory_bytes = 268_435_456 # 256 MiB
 x86_64_level = 1
+
+[[image]]
+name = "backup-storage"
+version = "13"
+display_name = "Backup storage"
+family = "debian"
+init = "systemd"
+stop_signal = 37
+base = "docker.io/library/debian:13@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6"
+minimum_memory_bytes = 268_435_456 # 256 MiB
+x86_64_level = 1
+ssh_user = "ghostrack-backup"
+template_only = true
+os_family = "debian"
 
 [[image]]
 name = "ubuntu"

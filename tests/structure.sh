@@ -2,7 +2,8 @@
 # Checks built stock images without booting them: no host keys and no
 # machine ID in them, the SSH policy, the masked units, the services
 # enabled at boot, the init at the command's path, the x86-64 level its
-# C library and init need, the image's config.
+# C library and init need, the image's config. The backup storage image's
+# SFTP login and kept host key are used too, in a throwaway container.
 #
 #   tests/structure.sh [NAME[:VERSION]...]   (every image without arguments)
 #
@@ -65,7 +66,8 @@ if [ -e /var/lib/dbus/machine-id ] || [ -L /var/lib/dbus/machine-id ]; then
 fi
 # Nothing of one instance is shared by all: no random seed, no keys or
 # password hashes.
-for path in /var/lib/systemd/random-seed /var/lib/seedrng /var/lib/systemd/credential.secret /root/.ssh/*; do
+for path in /var/lib/systemd/random-seed /var/lib/seedrng /var/lib/systemd/credential.secret /root/.ssh/* \
+    /var/lib/ghostrack-backup/* /home/*/.ssh; do
     [ -e "${path}" ] && fail "${path} is in the image"
 done
 awk -F: '\''$2 ~ /^\$/ { print $1 }'\'' /etc/shadow | while read -r user; do
@@ -170,6 +172,9 @@ fi
 # the policy is in force.
 ssh-keygen -A > /dev/null
 mkdir -p /run/sshd
+if [ -x /usr/local/sbin/ghostrack-backup-host-key ]; then
+    ghostrack-backup-host-key || fail "the kept host key is not made"
+fi
 sshd=$(command -v sshd || echo /usr/sbin/sshd)
 "${sshd}" -t || fail "sshd -t refuses the configuration"
 # (OpenSSH 10.6 prints the keywords in their usual case.)
@@ -178,6 +183,79 @@ echo "${config}" | grep -q -x -E "permitrootlogin (prohibit-password|without-pas
 echo "${config}" | grep -q -x "passwordauthentication no" || fail "password authentication is on"
 echo "${config}" | grep -q -x "kbdinteractiveauthentication no" || fail "keyboard-interactive authentication is on"
 true
+'
+
+# The backup storage image, after the checks above, which made the host keys.
+# shellcheck disable=SC2016 # expanded by the image's shell
+backup_storage_check='
+user=ghostrack-backup
+kept=/var/lib/ghostrack-backup/ssh_host_ed25519_key
+given=/etc/ssh/ssh_host_ed25519_key
+settings() {
+    /usr/sbin/sshd -T -C "user=$1,host=x,addr=127.0.0.1" 2> /dev/null | tr "[:upper:]" "[:lower:]"
+}
+[ "$(settings "${user}" | grep "^hostkey ")" = "hostkey ${kept}" ] || fail "sshd has another host key than the kept one"
+for setting in "chrootdirectory /srv/backup" "forcecommand internal-sftp -d /ghostrack" "disableforwarding yes" \
+    "permittty no" "permituserrc no" "permittunnel no" "x11forwarding no"; do
+    settings "${user}" | grep -q -x "${setting}" || fail "sshd does not say \"${setting}\" for ${user}"
+done
+settings root | grep -q -x "chrootdirectory none" || fail "the settings of ${user} are not its own"
+[ "$(systemctl is-enabled ghostrack-backup-host-key.service)" = enabled ] || fail "the host key unit is not enabled"
+[ "$(getent passwd "${user}")" = "${user}:x:1000:1000::/home/${user}:/usr/sbin/nologin" ] || fail "the account of ${user} is not as expected"
+[ "$(getent shadow "${user}" | cut -d: -f2)" = "*" ] || fail "${user} has a password field other than *"
+owners=$(stat -c "%n %U:%G %a" /srv /srv/backup /srv/backup/ghostrack "/home/${user}" /var/lib/ghostrack-backup)
+[ "${owners}" = "/srv root:root 755
+/srv/backup root:root 755
+/srv/backup/ghostrack ${user}:${user} 700
+/home/${user} ${user}:${user} 700
+/var/lib/ghostrack-backup root:root 700" ] || fail "the directories are not as expected: ${owners}"
+
+# The kept key is the one that was given, stays when /etc/ssh has another
+# or none, and is made when neither is there.
+fingerprint() { ssh-keygen -l -f "$1" | cut -d" " -f2; }
+[ "$(stat -c "%U:%G %a" "${kept}")" = "root:root 600" ] || fail "the kept host key is readable"
+cmp -s "${given}" "${kept}" || fail "the kept host key is not the one in /etc/ssh"
+[ "$(fingerprint "${kept}.pub")" = "$(fingerprint "${given}.pub")" ] || fail "the kept public key is another one"
+first=$(fingerprint "${kept}.pub")
+rm -f /etc/ssh/ssh_host_*
+ssh-keygen -A > /dev/null
+ghostrack-backup-host-key || fail "the host key unit fails with a kept key"
+[ "$(fingerprint "${kept}")" = "${first}" ] || fail "a redeploy changes the kept host key"
+rm -f /etc/ssh/ssh_host_* "${kept}" "${kept}.pub"
+ghostrack-backup-host-key || fail "the host key unit fails with no key"
+made=$(fingerprint "${kept}") || fail "no host key is made where none is given"
+[ "${made}" != "${first}" ] || fail "the host key made is not a new one"
+
+# The login, over the loopback.
+scratch=$(mktemp -d)
+ssh-keygen -q -t ed25519 -N "" -f "${scratch}/key"
+install -d -m 0700 -o "${user}" -g "${user}" "/home/${user}/.ssh"
+install -m 0600 -o "${user}" -g "${user}" "${scratch}/key.pub" "/home/${user}/.ssh/authorized_keys"
+echo "backup $(cut -d" " -f1,2 "${kept}.pub")" > "${scratch}/known_hosts"
+/usr/sbin/sshd -p 2222 -o ListenAddress=127.0.0.1 || fail "sshd does not start"
+set -- -i "${scratch}/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+    -o "UserKnownHostsFile=${scratch}/known_hosts" -o HostKeyAlias=backup -o LogLevel=ERROR
+batch() { sftp -q -P 2222 "$@" -b "${scratch}/batch" "${user}@127.0.0.1" 2>&1; }
+echo content > "${scratch}/file"
+printf "%s\n" pwd "put ${scratch}/file part" "rename part object" "ls -1 /" "get object ${scratch}/back" "rm object" > "${scratch}/batch"
+answer=$(batch "$@") || fail "SFTP does not work: ${answer}"
+echo "${answer}" | grep -q -x "Remote working directory: /ghostrack" || fail "SFTP does not start in /ghostrack: ${answer}"
+echo "${answer}" | grep -q -x -E "/?ghostrack/?" || fail "the chroot does not show ghostrack: ${answer}"
+cmp -s "${scratch}/file" "${scratch}/back" || fail "SFTP does not give back the file it took"
+for refused in "put ${scratch}/file /outside" "mkdir /outside" "rename /ghostrack /outside" "rm /ghostrack/../../../etc/passwd" "ls /etc"; do
+    echo "${refused}" > "${scratch}/batch"
+    batch "$@" > /dev/null && fail "SFTP takes \"${refused}\""
+done
+[ "$(ls -A /srv/backup)" = ghostrack ] || fail "SFTP wrote outside ghostrack: $(ls -A /srv/backup)"
+answer=$(ssh -p 2222 "$@" "${user}@127.0.0.1" "echo shell" < /dev/null 2>&1)
+[ "${answer}" = "This service allows sftp connections only." ] || fail "a command runs: ${answer}"
+answer=$(ssh -p 2222 -tt "$@" "${user}@127.0.0.1" < /dev/null 2>&1)
+case ${answer} in
+    *"PTY allocation request failed"*) ;;
+    *) fail "a terminal is given: ${answer}" ;;
+esac
+ssh -p 2222 -W 127.0.0.1:2222 "$@" "${user}@127.0.0.1" < /dev/null > /dev/null 2>&1 && fail "a port is forwarded"
+echo "backup_storage checked"
 '
 
 # needed_level IMAGE: the highest x86-64 level that the image's C library
@@ -205,7 +283,7 @@ needed_level() {
     echo "${needed:-1}"
 }
 
-while IFS=$'\t' read -r -u 3 name version family init stop_signal base display_name memory level; do
+while IFS=$'\t' read -r -u 3 name version family init stop_signal base display_name memory level ssh_user _template_only _os_family; do
     if [[ ${family} == freebsd ]]; then
         if [[ -n ${STRUCTURE_IMAGE:-} ]]; then
             echo "structure.sh: FreeBSD uses the prepared archive, without STRUCTURE_IMAGE" >&2
@@ -226,9 +304,9 @@ while IFS=$'\t' read -r -u 3 name version family init stop_signal base display_n
         fail "${image} is not built (scripts/build.sh ${name}:${version})"
         continue
     fi
-    problems=$(python3 - "${version}" "${display_name}" "${init}" "${stop_signal}" "${memory}" "${level}" "${family}" 3<<< "${config}" << 'PYTHON'
+    problems=$(python3 - "${version}" "${display_name}" "${init}" "${stop_signal}" "${memory}" "${level}" "${family}" "${ssh_user}" 3<<< "${config}" << 'PYTHON'
 import json, os, signal, sys
-version, title, init, stop, memory, level, family = (*sys.argv[1:4], int(sys.argv[4]), *sys.argv[5:])
+version, title, init, stop, memory, level, family, ssh_user = (*sys.argv[1:4], int(sys.argv[4]), *sys.argv[5:])
 image = json.load(os.fdopen(3))[0]
 config = image.get("Config") or {}
 labels = config.get("Labels") or {}
@@ -237,7 +315,7 @@ want = {
     "org.opencontainers.image.title": title,
     "org.opencontainers.image.version": version,
     "io.ghostrack.init-system": init,
-    "io.ghostrack.ssh-user": "root",
+    "io.ghostrack.ssh-user": ssh_user,
     "io.ghostrack.minimum-memory-bytes": memory,
     "io.ghostrack.x86-64-level": level,
 }
@@ -277,8 +355,10 @@ PYTHON
     elif [[ ${needed} != "${level}" ]]; then
         fail "the C library or the init needs x86-64 level ${needed}; images.toml says ${level}"
     fi
+    checks=${inside}${ssh_key_types_check}
+    [[ ${name} != backup-storage ]] || checks+=${backup_storage_check}
     # shellcheck disable=SC2086 # one unit a word
-    inside_out=$(podman run --rm --network none --entrypoint /bin/sh "${image}" -c "${inside}${ssh_key_types_check}" sh "${init}" "${family}" "${version}" ${masked_units} 2>&1) \
+    inside_out=$(podman run --rm --network none --entrypoint /bin/sh "${image}" -c "${checks}" sh "${init}" "${family}" "${version}" ${masked_units} 2>&1) \
         || fail "the checks inside the image did not run: ${inside_out}"
     while IFS= read -r line; do
         case ${line} in
@@ -286,6 +366,9 @@ PYTHON
         esac
     done <<< "${inside_out}"
     grep -q -x "ssh_key_types measured" <<< "${inside_out}" || fail "sshd -T does not say which SSH key types it takes"
+    if [[ ${name} == backup-storage ]]; then
+        grep -q -x "backup_storage checked" <<< "${inside_out}" || fail "the backup storage checks did not end: ${inside_out}"
+    fi
     save_ssh_key_types <<< "${inside_out}"
     [[ ${failures} == "${before}" ]] && echo "  ok"
 done 3<<< "${selected}"
