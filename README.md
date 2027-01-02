@@ -106,6 +106,9 @@ image on its own (`template_only`).
   (UID and GID 1000), which has SFTP only, in a chroot at `/srv/backup`.
   It starts in `/ghostrack` and can write only there. There is no shell,
   command, terminal or forwarding for it, and root has no key.
+- **Failed logins.** They do not block the address they come from
+  (`PerSourcePenalties no`), as a host that brings backups can share its
+  address with other guests.
 - **The host key.** sshd has one, the Ed25519 key in
   `/var/lib/ghostrack-backup`. `ghostrack-backup-host-key.service` puts it
   there at the first boot: the key `/etc/ssh` holds, which the platform can
@@ -136,7 +139,8 @@ packages above, that its C library and init need the x86-64 level
 `images.toml` gives (their `x86 ISA needed` notes, read with `readelf`),
 and the image's labels, command and stop signal. Of the backup storage
 image it also checks the SFTP login and its limits, over the loopback of
-the container, and that the host key is kept.
+the container, that the login still works after failed ones from the same
+address, and that the host key is kept.
 
 `tests/boot.sh` boots each Linux image as a container machine under QEMU with
 KVM, with a kernel-linux release's `bzImage` and `initramfs.cpio.zst` in

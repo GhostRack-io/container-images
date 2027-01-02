@@ -196,7 +196,7 @@ settings() {
 }
 [ "$(settings "${user}" | grep "^hostkey ")" = "hostkey ${kept}" ] || fail "sshd has another host key than the kept one"
 for setting in "chrootdirectory /srv/backup" "forcecommand internal-sftp -d /ghostrack" "disableforwarding yes" \
-    "permittty no" "permituserrc no" "permittunnel no" "x11forwarding no"; do
+    "permittty no" "permituserrc no" "permittunnel no" "x11forwarding no" "persourcepenalties no"; do
     settings "${user}" | grep -q -x "${setting}" || fail "sshd does not say \"${setting}\" for ${user}"
 done
 settings root | grep -q -x "chrootdirectory none" || fail "the settings of ${user} are not its own"
@@ -255,6 +255,15 @@ case ${answer} in
     *) fail "a terminal is given: ${answer}" ;;
 esac
 ssh -p 2222 -W 127.0.0.1:2222 "$@" "${user}@127.0.0.1" < /dev/null > /dev/null 2>&1 && fail "a port is forwarded"
+
+# The failed logins of others at an address do not keep the key out.
+ssh-keygen -q -t ed25519 -N "" -f "${scratch}/other"
+shift 2
+for _ in 1 2 3 4 5; do
+    ssh -p 2222 -i "${scratch}/other" "$@" "root@127.0.0.1" true < /dev/null > /dev/null 2>&1 && fail "another key logs in"
+done
+echo pwd > "${scratch}/batch"
+answer=$(batch -i "${scratch}/key" "$@") || fail "failed logins from its address keep the key out: ${answer}"
 echo "backup_storage checked"
 '
 

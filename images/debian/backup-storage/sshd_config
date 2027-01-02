@@ -3,6 +3,12 @@
 # redeploys, and the backup user gets SFTP in its chroot and nothing else.
 HostKey /var/lib/ghostrack-backup/ssh_host_ed25519_key
 
+# sshd would otherwise refuse every connection from an address for a while
+# after a few failed logins from it, also with the right key. The host that
+# brings the backups can share its address with other guests, whose failed
+# logins would then stop them.
+PerSourcePenalties no
+
 Match User ghostrack-backup
     ChrootDirectory /srv/backup
     ForceCommand internal-sftp -d /ghostrack
