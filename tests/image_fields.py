@@ -2,6 +2,7 @@
 """The optional fields of images.toml, and what images.json says of them."""
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -77,6 +78,20 @@ stock_release_entry "$(select_images "$3")" "ghcr.io/ghostrack-io/$4" "$5" "$6"'
         for name, accepted in (("backup-storage", True), ("-a", False), ("a-", False), ("a--b", False), ("a_b", False)):
             with self.subTest(name=name):
                 self.assertEqual(accepted, self.rows(IMAGE.replace("NAME", name)).returncode == 0)
+
+    def test_the_stale_base_build_takes_the_level_of_the_entry(self):
+        # A podman that keeps the arguments of the build and ends the script.
+        podman = self.work / "podman"
+        podman.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$PODMAN_ARGUMENTS"\nexit 1\n')
+        podman.chmod(0o755)
+        arguments = self.work / "arguments"
+        result = run("tests/arch-stale-base.sh", PATH=f"{self.work}:{os.environ['PATH']}",
+                     PODMAN_ARGUMENTS=str(arguments))
+        self.assertTrue(arguments.exists(), result.stderr)
+        passed = arguments.read_text().splitlines()
+        self.assertEqual("build", passed[0])
+        self.assertIn("VERSION=rolling", passed)
+        self.assertIn("X86_64_LEVEL=1", passed)
 
 
 if __name__ == "__main__":
