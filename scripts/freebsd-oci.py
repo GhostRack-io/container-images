@@ -64,7 +64,9 @@ def verify_root(archive, layer):
                         and path != PROFILE_PATH and not path.startswith(PROFILE_PATH + "/"),
                         f"conflicting FreeBSD root path: {path}")
                 if path in PROFILE_DIRS:
-                    require(entry.isdir() and path not in seen_dirs, f"unsafe FreeBSD profile directory: {path}")
+                    require(entry.isdir() and path not in seen_dirs and (entry.uid, entry.gid) == (0, 0)
+                            and not entry.mode & (stat.S_IWGRP | stat.S_IWOTH),
+                            f"unsafe FreeBSD profile directory: {path}")
                     seen_dirs.add(path)
                     needed.discard(path)
                 require(not path.startswith("/etc/ssh/ssh_host_")

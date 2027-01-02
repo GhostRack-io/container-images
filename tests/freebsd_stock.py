@@ -52,12 +52,14 @@ def write_member(archive, name, contents):
     archive.addfile(entry, io.BytesIO(contents))
 
 
-def fixture_layer(paths, directories=("./etc", "etc/profile.d")):
+def fixture_layer(paths, directories=("./etc", "etc/profile.d"), *, directory_metadata=None):
     member_bytes = io.BytesIO()
+    directory_metadata = directory_metadata or {}
     with tarfile.open(fileobj=member_bytes, mode="w") as root:
         for directory in directories:
             info = tarfile.TarInfo(directory)
             info.type = tarfile.DIRTYPE
+            info.uid, info.gid, info.mode = directory_metadata.get(directory, (0, 0, 0o755))
             root.addfile(info)
         for path in paths:
             write_member(root, path, b"fixture")
@@ -465,6 +467,14 @@ esac''')
             root.addfile(link)
         self.assert_failure(self.build_stock(self.make_archive(layer=gzip.compress(layer.getvalue()))),
                             "unsafe FreeBSD profile directory")
+
+    def test_profile_parent_directories_require_root_wheel_and_no_group_or_other_write(self):
+        for directory in ("./etc", "etc/profile.d"):
+            for uid, gid, mode in ((1000, 0, 0o755), (0, 1000, 0o755), (0, 0, 0o775), (0, 0, 0o757)):
+                with self.subTest(directory=directory, uid=uid, gid=gid, mode=oct(mode)):
+                    layer = fixture_layer(ROOT_FILES, directory_metadata={directory: (uid, gid, mode)})
+                    self.assert_failure(self.build_stock(self.make_archive(layer=layer)),
+                                        f"unsafe FreeBSD profile directory: /{directory.removeprefix('./')}")
 
     def test_freebsd_refuses_linux_check_paths(self):
         self.assert_failure(run(ROOT / "tests/structure.sh", "freebsd:15.2", STRUCTURE_IMAGE="linux:fixture"),
