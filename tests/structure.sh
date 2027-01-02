@@ -213,7 +213,7 @@ while IFS=$'\t' read -r -u 3 name version family init stop_signal base display_n
         fi
         artifact_dir=${FREEBSD_ARTIFACT_DIR:-${TMPDIR:-/tmp}/ghostrack-freebsd}
         echo "structure.sh: ${name}:${version} from ${artifact_dir}/image.tar"
-        "$repo/scripts/freebsd.sh" verify "$base" "$artifact_dir/image.tar" || fail "FreeBSD archive verification failed"
+        "$repo/scripts/freebsd.sh" verify "$base" "$artifact_dir/image.tar" || fail "FreeBSD stock archive or login profile verification failed"
         if [[ -n ${SSH_KEY_TYPES_FILE:-} ]]; then
             : > "$SSH_KEY_TYPES_FILE"
         fi

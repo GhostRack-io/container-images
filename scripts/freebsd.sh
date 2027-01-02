@@ -1,19 +1,20 @@
 #!/bin/bash
-# Collect and verify the unmodified FreeBSD OCI userland for the check build.
+# Prepare the pinned FreeBSD OCI userland with the GhostRack login profile.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 action=$1
 source=$2
+profile="$repo/common/guest-login.sh"
 fields=$(python3 -I -c '
 import json, sys
 pin = json.loads(sys.argv[1])
-print(pin["url"], pin["sha256"], pin["manifest"], sep="\t")
+print(pin["url"], pin["sha256"], pin["manifest"], pin["stock_digest"], sep="\t")
 ' "$source")
-IFS=$'\t' read -r url archive_digest manifest_digest <<< "$fields"
+IFS=$'\t' read -r url archive_digest manifest_digest stock_digest <<< "$fields"
 
 if [[ $action == verify ]]; then
-    exec python3 -I "$repo/scripts/freebsd-oci.py" --structure "$3" "$manifest_digest"
+    exec python3 -I "$repo/scripts/freebsd-oci.py" "$3" "$stock_digest" "$profile"
 fi
 
 [[ $action == build ]] || { echo "freebsd.sh: expected build or verify" >&2; exit 2; }
@@ -48,7 +49,8 @@ fi
 
 staged=$(mktemp "$artifacts/.freebsd-image.XXXXXX")
 skopeo --tmpdir "$work" --override-os freebsd --override-arch amd64 \
-    copy --preserve-digests "oci-archive:$archive" "oci-archive:$staged:$version"
-python3 -I "$repo/scripts/freebsd-oci.py" "$staged" "$manifest_digest"
+    copy --preserve-digests "oci-archive:$archive" "oci-archive:$work/base.tar:$version"
+python3 -I "$repo/scripts/freebsd-oci.py" "$work/base.tar" "$manifest_digest" "$profile" --build "$staged"
+python3 -I "$repo/scripts/freebsd-oci.py" "$staged" "$stock_digest" "$profile"
 mv -fT -- "$staged" "$artifacts/image.tar"
 staged=

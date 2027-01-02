@@ -89,8 +89,12 @@ if [ -z "${GHOSTRACK_NETWORK_SHOWN:-}" ]; then
         guest_network() {
             url='http://169.254.169.42/v1/network.txt?view=login'
             if command -v curl >/dev/null 2>&1; then
-                uuid=$(guest_uuid /run/ghostrack-instance-id)
-                [ -n "$uuid" ] || uuid=$(guest_uuid /sys/class/dmi/id/product_uuid)
+                if [ "$(uname -s)" = FreeBSD ]; then
+                    uuid=$(kenv -q smbios.system.uuid 2>/dev/null | guest_uuid /dev/stdin)
+                else
+                    uuid=$(guest_uuid /run/ghostrack-instance-id)
+                    [ -n "$uuid" ] || uuid=$(guest_uuid /sys/class/dmi/id/product_uuid)
+                fi
                 if [ -n "$uuid" ]; then
                     # Only pass a complete successful body to the banner.
                     # Cap the pipe too, for curl versions whose filesize
@@ -109,6 +113,8 @@ if [ -z "${GHOSTRACK_NETWORK_SHOWN:-}" ]; then
                     return
                 fi
                 curl --noproxy '*' -fsm 1 "$url" 2>/dev/null
+            elif [ "$(uname -s)" = FreeBSD ] && command -v fetch >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+                env -i PATH=/bin:/usr/bin timeout 2 fetch -q -A -T 1 -o - "$url" 2>/dev/null
             elif command -v wget >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
                 timeout 1 env -u http_proxy -u HTTP_PROXY -u all_proxy -u ALL_PROXY wget -qT 1 -O - "$url" 2>/dev/null
             fi
@@ -139,8 +145,13 @@ if [ -z "${GHOSTRACK_NETWORK_SHOWN:-}" ]; then
         release=/etc/os-release
         [ -r "$release" ] || release=/usr/lib/os-release
         {
-            printf '%s\n' "$(head -c 4096 /proc/cpuinfo 2>/dev/null | guest_cpu)"
-            printf '%s\n' "$(head -c 4096 "$release" 2>/dev/null | guest_os)"
+            if [ "$(uname -s)" = FreeBSD ]; then
+                sysctl -n hw.model 2>/dev/null || printf '\n'
+                printf 'FreeBSD %s\n' "$(freebsd-version -u)"
+            else
+                printf '%s\n' "$(head -c 4096 /proc/cpuinfo 2>/dev/null | guest_cpu)"
+                printf '%s\n' "$(head -c 4096 "$release" 2>/dev/null | guest_os)"
+            fi
             guest_network | head -c 2048
         } | LC_ALL=C awk '
             function detail(label, value, limit, end) {

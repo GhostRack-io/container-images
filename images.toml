@@ -13,6 +13,7 @@
 #   base          the official image, by tag and digest; scripts/update-bases.sh
 #                 moves the digests (and a released Alpine's version
 #                 to its current release)
+#   stock_digest  the FreeBSD stock OCI manifest digest after adding the login profile
 #   archive       the official FreeBSD OCI archive URL, archive SHA-256 and
 #                 leaf manifest digest for the check build
 #   minimum_memory_bytes
@@ -173,6 +174,7 @@ version = "15.2"
 display_name = "FreeBSD 15.2"
 family = "freebsd"
 init = "rc"
+stock_digest = "sha256:94dedd15fc3a824f1c46ddabe1ee07bdef2e1b9f5d38406703697ff0c151ae94"
 archive = { url = "https://download.freebsd.org/releases/OCI-IMAGES/15.2-RELEASE/amd64/Latest/FreeBSD-15.2-RELEASE-amd64-container-image-notoolchain.txz", sha256 = "af75792532f8ffc9ec1b99cd5d04dacc3052d5748e93824ef569287a8118771d", manifest = "sha256:a9c77fe5ec3eb9a463f800a0eed71d24b514eed84b368ed068228be843e5ee51" }
 minimum_memory_bytes = 536_870_912 # 512 MiB
 x86_64_level = 1

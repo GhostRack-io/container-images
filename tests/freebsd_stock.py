@@ -17,6 +17,8 @@ CI = (ROOT / ".github/workflows/ci.yml").read_text()
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 CONFIG = "application/vnd.oci.image.config.v1+json"
 LAYER = "application/vnd.oci.image.layer.v1.tar+gzip"
+PROFILE = "etc/profile.d/ghostrack-network.sh"
+ROOT_FILES = ("./etc/rc", "usr/sbin/sshd")
 
 
 def run(*command, cwd=ROOT, **env):
@@ -50,9 +52,13 @@ def write_member(archive, name, contents):
     archive.addfile(entry, io.BytesIO(contents))
 
 
-def fixture_layer(paths):
+def fixture_layer(paths, directories=("./etc", "etc/profile.d")):
     member_bytes = io.BytesIO()
     with tarfile.open(fileobj=member_bytes, mode="w") as root:
+        for directory in directories:
+            info = tarfile.TarInfo(directory)
+            info.type = tarfile.DIRTYPE
+            root.addfile(info)
         for path in paths:
             write_member(root, path, b"fixture")
     return gzip.compress(member_bytes.getvalue())
@@ -68,6 +74,10 @@ class FreeBSDStockTest(unittest.TestCase):
         self.bin.mkdir()
         self.path = str(self.bin) + os.pathsep + os.environ["PATH"]
         (self.work / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+        (self.work / "common").mkdir()
+        self.profile = self.work / "common/guest-login.sh"
+        self.profile.write_bytes((ROOT / "common/guest-login.sh").read_bytes())
+        self.stock = self.work / "stock.tar"
         (self.work / "images.toml").write_bytes((ROOT / "images.toml").read_bytes())
 
     def stub(self, tool, shell):
@@ -192,13 +202,13 @@ esac''')
 
     def pin_inventory(self, pin):
         stock = tomllib.loads((ROOT / "images.toml").read_text())["image"]
-        pinned = next(image["archive"]["manifest"] for image in stock if image["family"] == "freebsd")
+        pinned = next(image["stock_digest"] for image in stock if image["family"] == "freebsd")
         (self.work / "images.toml").write_text((ROOT / "images.toml").read_text().replace(pinned, pin))
 
     def test_push_checks_platform_archive_and_anonymous_manifest_before_writing_metadata(self):
         self.fake_registry()
         (self.work / "ssh-key-types").touch()
-        pin = self.make_archive()
+        pin = self.make_stock()
         self.pin_inventory(pin)
         self.assert_success(self.job("Push to GHCR", "freebsd:15.2", pin))
         metadata = self.work / "pushed.json"
@@ -217,17 +227,22 @@ esac''')
             metadata.write_text("stale")
             self.assert_failure(self.job("Push to GHCR", "freebsd:15.2", pin, **settings), words)
             self.assertFalse(metadata.exists())
-        for build, words in (({"architecture": "arm64"}, "freebsd/amd64"),
-                             ({"altered": (LAYER, "digest")}, "OCI blob digest mismatch")):
-            pin = self.make_archive(**build)
+        for layer in (0, 1):
+            pin = self.make_stock()
             self.pin_inventory(pin)
-            self.assert_failure(self.job("Push to GHCR", "freebsd:15.2", pin), words)
+            descriptors = json.loads((self.work / "manifest.raw").read_bytes())["layers"]
+            self.corrupt_layer(self.archive, descriptors[layer])
+            self.assert_failure(self.job("Push to GHCR", "freebsd:15.2", pin), "OCI blob digest mismatch")
             self.assertFalse(metadata.exists())
+        pin = self.make_archive(architecture="arm64")
+        self.pin_inventory(pin)
+        self.assert_failure(self.job("Push to GHCR", "freebsd:15.2", pin), "freebsd/amd64")
+        self.assertFalse(metadata.exists())
 
     def test_carry_keeps_only_the_qualified_verified_entry(self):
         self.fake_registry()
         (self.work / "ssh-key-types").touch()
-        pin = self.make_archive()
+        pin = self.make_stock()
         self.pin_inventory(pin)
         self.assert_success(self.job("Push to GHCR", "freebsd:15.2", pin))
         metadata = self.work / "pushed.json"
@@ -241,6 +256,12 @@ esac''')
             metadata.write_text(json.dumps(prior))
             self.assertNotEqual(self.job(step, "freebsd:15.2", pin, **settings).returncode, 0)
             self.assertFalse(metadata.exists())
+        original = next(image["archive"]["manifest"] for image in
+                        tomllib.loads((self.work / "images.toml").read_text())["image"] if image["family"] == "freebsd")
+        latest.write_text(json.dumps({"images": [{**prior, "digest": original,
+                                                  "reference": f"ghcr.io/ghostrack-io/freebsd@{original}"}]}))
+        self.assert_failure(self.job(step, "freebsd:15.2", original), "unqualified FreeBSD pin")
+        self.assertFalse(metadata.exists())
         latest.write_text(json.dumps({"images": [{**prior, "stop_signal": 0}]}))
         self.assertNotEqual(self.job(step, "freebsd:15.2", pin).returncode, 0)
         self.assertFalse(metadata.exists())
@@ -280,14 +301,21 @@ esac''')
             self.assertIn(f"release create images-20261224-1 {asset} --draft",
                           (self.work / "gh-release.log").read_text())
 
-    def make_archive(self, *, operating_system="freebsd", architecture="amd64", layer=None, altered=None):
+    def make_archive(self, *, operating_system="freebsd", architecture="amd64", layer=None, altered=None,
+                     diff_id=None):
         if layer is None:
-            layer = fixture_layer(("./etc/rc", "usr/sbin/sshd"))
-        config = json_bytes({"os": operating_system, "architecture": architecture})
+            layer = fixture_layer(ROOT_FILES)
+        config = json_bytes({
+            "os": operating_system,
+            "architecture": architecture,
+            "config": {"cmd": ["/bin/sh"]},
+            "rootfs": {"type": "layers", "diff_ids": [diff_id or descriptor(gzip.decompress(layer), LAYER)["digest"]]},
+            "history": [{"created_by": "fixture"}],
+        })
         manifest = json_bytes({"schemaVersion": 2, "config": descriptor(config, CONFIG),
                                "layers": [descriptor(layer, LAYER)]})
         (self.work / "manifest.raw").write_bytes(manifest)
-        leaf = descriptor(manifest, MANIFEST)
+        leaf = {**descriptor(manifest, MANIFEST), "annotations": {"org.opencontainers.image.ref.name": "15.2"}}
         index = {"schemaVersion": 2, "manifests": [leaf]}
         with tarfile.open(self.archive, "w") as archive:
             write_member(archive, "index.json", json_bytes(index))
@@ -300,8 +328,74 @@ esac''')
                 write_member(archive, "blobs/" + pin.replace(":", "/"), blob)
         return leaf["digest"]
 
-    def verify(self, pin):
-        return run(sys.executable, "-I", ROOT / "scripts/freebsd-oci.py", "--structure", self.archive, pin)
+    def build_stock(self, pin):
+        return run(sys.executable, "-I", ROOT / "scripts/freebsd-oci.py", self.archive, pin, self.profile,
+                   "--build", self.stock)
+
+    def verify_stock(self, pin, profile=None):
+        return run(sys.executable, "-I", ROOT / "scripts/freebsd-oci.py", self.stock, pin, profile or self.profile)
+
+    @staticmethod
+    def read_blob(archive, pin):
+        return archive.extractfile("blobs/" + pin.replace(":", "/")).read()
+
+    @staticmethod
+    def corrupt_layer(path, layer):
+        with tarfile.open(path) as archive:
+            offset = archive.getmember("blobs/" + layer["digest"].replace(":", "/")).offset_data
+        with path.open("r+b") as archive:
+            archive.seek(offset)
+            original = archive.read(1)[0]
+            archive.seek(offset)
+            archive.write(bytes([original ^ 1]))
+
+    def make_stock(self):
+        upstream = self.make_archive()
+        pin = self.assert_success(self.build_stock(upstream)).strip()
+        self.stock.replace(self.archive)
+        with tarfile.open(self.archive) as archive:
+            (self.work / "manifest.raw").write_bytes(self.read_blob(archive, pin))
+        return pin
+
+    def test_reproducible_stock_adds_only_the_login_layer(self):
+        upstream_pin = self.make_archive()
+        stock_pin = self.assert_success(self.build_stock(upstream_pin)).strip()
+        self.assertNotEqual(upstream_pin, stock_pin)
+        self.assert_success(self.verify_stock(stock_pin))
+        self.assert_failure(self.verify_stock(upstream_pin), "OCI manifest digest")
+        different = self.work / "different.sh"
+        different.write_text("return 0\n")
+        self.assert_failure(self.verify_stock(stock_pin, different), "unexpected FreeBSD login profile layer")
+        first_build = self.stock.read_bytes()
+        self.assertEqual(stock_pin, self.assert_success(self.build_stock(upstream_pin)).strip())
+        self.assertEqual(first_build, self.stock.read_bytes())
+        with tarfile.open(self.archive) as upstream, tarfile.open(self.stock) as stock:
+            original = json.loads(self.read_blob(upstream, upstream_pin))
+            manifest = json.loads(self.read_blob(stock, stock_pin))
+            self.assertEqual(original["layers"], manifest["layers"][:1])
+            original_layer = original["layers"][0]["digest"]
+            self.assertEqual(self.read_blob(upstream, original_layer), self.read_blob(stock, original_layer))
+            base_config = json.loads(self.read_blob(upstream, original["config"]["digest"]))
+            config = json.loads(self.read_blob(stock, manifest["config"]["digest"]))
+            self.assertEqual(config["config"], base_config["config"])
+            self.assertEqual(config["history"][:-1], base_config["history"])
+            self.assertEqual(config["rootfs"]["diff_ids"][:-1], base_config["rootfs"]["diff_ids"])
+            for directory in ("blobs", "blobs/sha256"):
+                self.assertTrue(stock.getmember(directory).isdir())
+            index = json.load(stock.extractfile("index.json"))
+            self.assertEqual(len(index["manifests"]), 1)
+            self.assertEqual(index["manifests"][0]["annotations"]["org.opencontainers.image.ref.name"], "15.2")
+            profile_tar = gzip.decompress(self.read_blob(stock, manifest["layers"][1]["digest"]))
+            diff_id = "sha256:" + hashlib.sha256(profile_tar).hexdigest()
+            self.assertEqual(config["rootfs"]["diff_ids"][-1], diff_id)
+            with tarfile.open(fileobj=io.BytesIO(profile_tar)) as profile:
+                [entry] = profile.getmembers()
+                self.assertTrue(entry.isfile())
+                self.assertEqual((entry.name, entry.uid, entry.gid, entry.uname, entry.gname, entry.mode),
+                                 (PROFILE, 0, 0, "root", "wheel", 0o644))
+                self.assertEqual(profile.extractfile(entry).read(), self.profile.read_bytes())
+        self.stock.replace(self.archive)
+        self.assert_failure(self.build_stock(stock_pin), "expected 1 FreeBSD OCI layers")
 
     def test_archive_checksum_before_skopeo_and_preserves_existing_output(self):
         wrong = self.work / "wrong.txz"
@@ -316,34 +410,61 @@ esac''')
         self.assertEqual(b"previous", self.archive.read_bytes())
 
     def test_manifest_and_actual_blob_sizes_and_digests(self):
-        self.assert_success(self.verify(self.make_archive()))
-        self.assert_failure(self.verify("sha256:" + "0" * 64), "OCI manifest digest")
+        self.assert_success(self.build_stock(self.make_archive()))
+        self.assert_failure(self.build_stock("sha256:" + "0" * 64), "OCI manifest digest")
         for media_type in (MANIFEST, CONFIG, LAYER):
             for field in ("size", "digest"):
                 with self.subTest(media_type=media_type, field=field):
-                    self.assert_failure(self.verify(self.make_archive(altered=(media_type, field))),
+                    self.assert_failure(self.build_stock(self.make_archive(altered=(media_type, field))),
                                         f"OCI blob {field} mismatch")
 
     def test_strict_platform(self):
         for os_name, arch in (("linux", "amd64"), ("freebsd", "arm64"), ("FreeBSD", "amd64")):
             with self.subTest(os=os_name, arch=arch):
-                self.assert_failure(self.verify(self.make_archive(operating_system=os_name, architecture=arch)),
+                self.assert_failure(self.build_stock(self.make_archive(operating_system=os_name, architecture=arch)),
                                     "expected the FreeBSD OCI platform freebsd/amd64")
 
     def test_corrupt_gzip_with_matching_descriptor(self):
-        blob = bytearray(fixture_layer(("etc/rc", "usr/sbin/sshd")))
-        blob[-8] ^= 1  # Corrupt the CRC and compute the descriptors from these exact bytes.
-        self.assert_failure(self.verify(self.make_archive(layer=bytes(blob))), "CRC check failed")
+        blob = bytearray(fixture_layer(ROOT_FILES))
+        diff_id = "sha256:" + hashlib.sha256(gzip.decompress(blob)).hexdigest()
+        blob[-8] ^= 1  # The gzip CRC is invalid even though the OCI descriptor matches.
+        self.assert_failure(self.build_stock(self.make_archive(layer=bytes(blob), diff_id=diff_id)),
+                            "CRC check failed")
 
     def test_structure_requires_rc_and_sshd_and_rejects_baked_keys(self):
         for missing in ("etc/rc", "usr/sbin/sshd"):
             with self.subTest(missing=missing):
                 layer = fixture_layer(path for path in ("etc/rc", "usr/sbin/sshd") if path != missing)
-                self.assert_failure(self.verify(self.make_archive(layer=layer)), f"missing FreeBSD files: /{missing}")
+                self.assert_failure(self.build_stock(self.make_archive(layer=layer)), f"missing FreeBSD files: /{missing}")
         for key in ("etc/ssh/ssh_host_ed25519_key", "./root/.ssh/authorized_keys"):
             with self.subTest(key=key):
                 layer = fixture_layer(("etc/rc", "usr/sbin/sshd", key))
-                self.assert_failure(self.verify(self.make_archive(layer=layer)), "SSH key material")
+                self.assert_failure(self.build_stock(self.make_archive(layer=layer)), "SSH key material")
+
+    def test_profile_target_requires_real_unshadowed_parent_directories(self):
+        no_profile_dir = fixture_layer(ROOT_FILES, directories=("etc",))
+        self.assert_failure(self.build_stock(self.make_archive(layer=no_profile_dir)),
+                            "missing FreeBSD files: /etc/profile.d")
+        for path, reason in (
+            ("./etc/profile.d", "unsafe FreeBSD profile directory"),
+            ("etc/profile.d/../profile.d/ghostrack-network.sh", "unsafe FreeBSD root path"),
+            (PROFILE, "conflicting FreeBSD root path"),
+            (PROFILE + "/child", "conflicting FreeBSD root path"),
+            ("etc/.wh.profile.d", "conflicting FreeBSD root path"),
+        ):
+            with self.subTest(path=path):
+                self.assert_failure(self.build_stock(self.make_archive(layer=fixture_layer((*ROOT_FILES, path)))),
+                                    reason)
+        layer = io.BytesIO()
+        with tarfile.open(fileobj=layer, mode="w") as root:
+            for path in ROOT_FILES:
+                write_member(root, path, b"fixture")
+            link = tarfile.TarInfo("etc/profile.d")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "/tmp"
+            root.addfile(link)
+        self.assert_failure(self.build_stock(self.make_archive(layer=gzip.compress(layer.getvalue()))),
+                            "unsafe FreeBSD profile directory")
 
     def test_freebsd_refuses_linux_check_paths(self):
         self.assert_failure(run(ROOT / "tests/structure.sh", "freebsd:15.2", STRUCTURE_IMAGE="linux:fixture"),

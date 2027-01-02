@@ -152,8 +152,9 @@ it). It downloads about a gigabyte and is not part of CI.
 ### FreeBSD candidate image
 
 Check builds prepare the pinned FreeBSD 15.2 amd64 `notoolchain` OCI
-archive and verify its manifest, config and gzip layer. The structure check
-reads the FreeBSD filesystem as data. The check job uploads
+archive, verify its manifest and add the GhostRack login profile as a
+separate OCI layer. The structure check verifies the pinned stock manifest,
+the original userland layer and the login profile without extracting the root. The check job uploads
 `image-freebsd-15-2` with `image.tar` and the
 [FreeBSD source notice](FREEBSD-SOURCE.md). The ordinary release publishes
 the identical OCI manifest by digest and dated tag, and includes the notice

@@ -228,7 +228,7 @@ jobs:
             IFS=$'\t' read -r _ _ _ _ _ pin _ <<< "$row"
             scripts/freebsd.sh verify "$pin" image.tar
             [[ -f ssh-key-types && ! -s ssh-key-types ]]
-            tested=$(jq -er .manifest <<< "$pin")
+            tested=$(jq -er .stock_digest <<< "$pin")
             platform=(--override-os freebsd --override-arch amd64)
           elif [[ $name == nixos ]]; then
             tested=$(skopeo inspect --raw oci-archive:image.tar | sha256sum)
@@ -303,7 +303,7 @@ jobs:
           if [[ $name == freebsd ]]; then
             row=$(select_images "$SELECTED")
             IFS=$'\t' read -r _ _ _ _ _ pin _ <<< "$row"
-            [[ $digest == "$(jq -er .manifest <<< "$pin")" ]] || { echo "unqualified FreeBSD pin" >&2; exit 1; }
+            [[ $digest == "$(jq -er .stock_digest <<< "$pin")" ]] || { echo "unqualified FreeBSD pin" >&2; exit 1; }
             expected=$(stock_release_entry "$row" "$repository" "$tag" "$digest")
             jq -e --argjson expected "$expected" 'del(.carried_from) == $expected' <<< "$entry" >/dev/null
             platform=(--override-os freebsd --override-arch amd64)

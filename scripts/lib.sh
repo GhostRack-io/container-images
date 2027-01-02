@@ -28,7 +28,7 @@ if not images:
 seen = set()
 for image in images:
     family = image.get("family")
-    if family == "freebsd" and set(image) == set(FIELDS) - {"base", "stop_signal"} | {"archive"}:
+    if family == "freebsd" and set(image) == set(FIELDS) - {"base", "stop_signal"} | {"archive", "stock_digest"}:
         archive = image.pop("archive")
         if not isinstance(archive, dict) or set(archive) != {"url", "sha256", "manifest"} or \
                 not all(isinstance(value, str) for value in archive.values()) or \
@@ -36,7 +36,11 @@ for image in images:
                 not re.fullmatch(r"[0-9a-f]{64}", archive["sha256"]) or \
                 not re.fullmatch(r"sha256:[0-9a-f]{64}", archive["manifest"]):
             die("FreeBSD requires an official HTTPS archive with archive and manifest digests")
-        image["base"] = json.dumps(archive, separators=(",", ":"))
+        stock_digest = image.pop("stock_digest")
+        if not isinstance(stock_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", stock_digest) or \
+                stock_digest == archive["manifest"]:
+            die("FreeBSD requires a separate stock manifest digest")
+        image["base"] = json.dumps({**archive, "stock_digest": stock_digest}, separators=(",", ":"))
         image["stop_signal"] = None
     elif family == "nixos" and set(image) == set(FIELDS) - {"base"} | {"flake"}:
         image["base"] = image.pop("flake")
