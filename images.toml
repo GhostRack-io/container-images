@@ -27,7 +27,8 @@
 #
 # Optional, for an image built from a Containerfile:
 #
-#   ssh_user      the user the platform's SSH keys log in as; root without it
+#   ssh_user      the user the platform's SSH keys log in as; root without it.
+#                 Only for a template_only variant of the debian family
 #   template_only true for an image that only a rental template offers, not
 #                 the list of stock images. It is a variant of its family's
 #                 image, built by images/<family>/<name>/setup.sh

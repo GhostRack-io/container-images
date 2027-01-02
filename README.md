@@ -42,8 +42,8 @@ images on Docker Hub, pinned by digest. Each image's command is
 signal on which that init shuts down cleanly (the kernel delivers no other
 to it). Labels: `org.opencontainers.image.source`, `.title`, `.version`,
 `.revision`, `io.ghostrack.init-system` (`systemd` or `openrc`),
-`io.ghostrack.ssh-user` (`root`, or the backup storage image's user), `io.ghostrack.minimum-memory-bytes`
-and `io.ghostrack.x86-64-level`.
+`io.ghostrack.ssh-user` (`root`, or the backup storage image's user),
+`io.ghostrack.minimum-memory-bytes` and `io.ghostrack.x86-64-level`.
 
 An instance of an image needs at least its minimum memory: below it the
 package manager is killed for memory (dnf on EL 9 needs more than
@@ -169,8 +169,8 @@ time to `running`, `MemAvailable` at its minimum memory and its
 gzip-compressed size. The backup storage image's disks get a login for root
 for these checks. Its first instance is given a host key, which must stay
 after `/etc/ssh` has lost it, and its own user must have SFTP in
-`/ghostrack` only. CI boots this image too. It needs podman, `qemu-system-x86_64`, `/dev/kvm`,
-`mkfs.ext4`, `ssh` and network access.
+`/ghostrack` only. CI boots this image too. The script needs podman,
+`qemu-system-x86_64`, `/dev/kvm`, `mkfs.ext4`, `ssh` and network access.
 
 `tests/arch-stale-base.sh` builds the Arch Linux image from the official
 base of 2025-09-07 and runs `tests/structure.sh` on it. The build's upgrade

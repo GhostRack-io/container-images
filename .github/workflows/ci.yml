@@ -6,7 +6,9 @@
 # the digests pushed) to a release images-<YYYYMMDD>-<n>, the same n. The
 # refresh runner boots the released images before import. The hosted
 # NixOS leg also runs the KVM floor proof and stock boot fixture with the
-# signed platform kernel. FreeBSD is prepared as an artifact on check runs.
+# signed platform kernel. The backup storage leg boots its image through the
+# same fixture with that kernel. FreeBSD is prepared as an artifact on check
+# runs.
 #
 # When an ordinary build fails, its entry can carry forward from the
 # latest release with the same digest and this release's dated tag.

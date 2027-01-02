@@ -95,7 +95,7 @@ cleanup() {
 trap cleanup EXIT
 
 # A throwaway key: the account's key, which the platform's init writes to
-# root's authorized_keys.
+# the image's SSH user's authorized_keys.
 ssh-keygen -q -t ed25519 -N '' -C boot-test -f "${work}/key"
 
 failures=0
